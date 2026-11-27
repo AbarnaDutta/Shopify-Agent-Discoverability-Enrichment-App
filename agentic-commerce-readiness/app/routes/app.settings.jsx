@@ -1,6 +1,6 @@
 import { useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Bot,
@@ -17,8 +17,10 @@ import {
   Store,
   Upload,
   Download,
+  Loader2,
 } from "lucide-react";
 
+const BACKEND_URL = "https://geo.properoapps.in/api";
 const SETTINGS_KEY = "acr_settings";
 
 const DEFAULT_SETTINGS = {
@@ -29,13 +31,12 @@ const DEFAULT_SETTINGS = {
   agentDiscovery: true,
   proxyStatus: true,
 };
+
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
 
   if (!session?.shop) {
-    throw new Response("Shopify session is missing.", {
-      status: 401,
-    });
+    throw new Response("Shopify session is missing.", { status: 401 });
   }
 
   try {
@@ -56,10 +57,7 @@ export const loader = async ({ request }) => {
 
     if (result.errors?.length || !result.data?.shop) {
       console.error("Settings store query failed:", result.errors);
-
-      throw new Response("Unable to fetch Shopify store details.", {
-        status: 502,
-      });
+      throw new Response("Unable to fetch Shopify store details.", { status: 502 });
     }
 
     const shop = result.data.shop;
@@ -73,33 +71,60 @@ export const loader = async ({ request }) => {
     };
   } catch (error) {
     console.error("Settings loader error:", error);
-
-    if (error instanceof Response) {
-      throw error;
-    }
-
-    throw new Response("Unable to load Shopify store details.", {
-      status: 500,
-    });
+    if (error instanceof Response) throw error;
+    throw new Response("Unable to load Shopify store details.", { status: 500 });
   }
 };
+
+// ── Helpers for CSV Operations ──
+
+function triggerDownload(csvContent, fileName) {
+  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.setAttribute("download", fileName);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+// Simple CSV Parser to handle quotes and commas correctly
+function parseCSV(text) {
+  const lines = text.split(/\r\n|\n/);
+  const result = [];
+  if (lines.length < 1) return result;
+
+  // Parse headers
+  const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
+  
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    
+    // Regex to split by comma, ignoring commas inside quotes
+    const row = lines[i].match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g) || [];
+    const obj = {};
+    headers.forEach((header, index) => {
+      let val = row[index] || "";
+      val = val.trim().replace(/^"|"$/g, '').replace(/""/g, '"'); // Remove outer quotes & unescape inner
+      obj[header] = val;
+    });
+    result.push(obj);
+  }
+  return result;
+}
+
 export default function Settings({ onRelaunchTour }) {
   const loaderData = useLoaderData();
+  const fileInputRef = useRef(null);
 
   const shopName = loaderData?.shopName || "Unavailable";
   const shopDomain = loaderData?.shopDomain || "Unavailable";
   const shopPlan = loaderData?.shopPlan || "Unavailable";
   const isConnected = loaderData?.isConnected === true;
-
-  const agentFilesStatus =
-    loaderData?.agentFilesStatus || "Managed by Agentic Commerce";
-
-  const proxyStatus =
-    loaderData?.proxyStatus || "Unavailable";
-
   const shopEmail = loaderData?.shopEmail || "";
 
-  // Keep browser settings separate for each store.
   const settingsKey = `${SETTINGS_KEY}:${shopDomain}`;
 
   const [settings, setSettings] = useState(() => ({
@@ -108,10 +133,13 @@ export default function Settings({ onRelaunchTour }) {
   }));
 
   const [saved, setSaved] = useState(false);
+  
+  // State for CSV operations
+  const [isImporting, setIsImporting] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
 
   useEffect(() => {
     let storedSettings = {};
-
     try {
       const stored = localStorage.getItem(settingsKey);
       storedSettings = stored ? JSON.parse(stored) : {};
@@ -122,39 +150,25 @@ export default function Settings({ onRelaunchTour }) {
     setSettings({
       ...DEFAULT_SETTINGS,
       ...storedSettings,
-      notificationEmail:
-        storedSettings?.notificationEmail?.trim() || shopEmail,
+      notificationEmail: storedSettings?.notificationEmail?.trim() || shopEmail,
     });
   }, [shopEmail, settingsKey]);
 
   const updateSetting = (key, value) => {
-    setSettings((previous) => ({
-      ...previous,
-      [key]: value,
-    }));
-
+    setSettings((previous) => ({ ...previous, [key]: value }));
     setSaved(false);
   };
 
   const saveSettings = () => {
     const notificationEmail = settings.notificationEmail.trim();
-
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(notificationEmail)) {
       alert("Please enter a valid notification email.");
       return;
     }
 
-    const nextSettings = {
-      ...settings,
-      notificationEmail,
-    };
-
+    const nextSettings = { ...settings, notificationEmail };
     try {
-      localStorage.setItem(
-        settingsKey,
-        JSON.stringify(nextSettings)
-      );
-
+      localStorage.setItem(settingsKey, JSON.stringify(nextSettings));
       setSettings(nextSettings);
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2500);
@@ -164,28 +178,111 @@ export default function Settings({ onRelaunchTour }) {
     }
   };
 
-  const resetSettings = () => {
-    const resetValues = {
-      ...DEFAULT_SETTINGS,
-      notificationEmail: shopEmail,
-    };
+  const storeLabel = shopName || shopDomain || "Shopify store";
+
+  // ── CSV Operations ──
+
+  const handleDownloadTemplate = () => {
+    // Basic template for bulk upload
+    const template = "product_id,title,gtin_mpn,specifications\n" +
+                     "gid://shopify/Product/123456789,Example Product,0123456789012,\"Material: Cotton, Size: Large\"";
+    triggerDownload(template, "catalog-import-template.csv");
+  };
+
+  const handleExportCSV = async () => {
+    if (!shopDomain || isExporting) return;
+    setIsExporting(true);
 
     try {
-      localStorage.setItem(
-        settingsKey,
-        JSON.stringify(resetValues)
-      );
+      // Fetch the freshest data directly from the backend
+      const response = await fetch(`${BACKEND_URL}/audits/latest?shop_domain=${encodeURIComponent(shopDomain)}`);
+      
+      if (!response.ok) {
+        throw new Error("Could not fetch the latest audit report.");
+      }
 
-      setSettings(resetValues);
-      setSaved(true);
-      window.setTimeout(() => setSaved(false), 2500);
+      const data = await response.json();
+      const products = data.products || [];
+      
+      if (products.length === 0) {
+        alert("No products found in the latest audit to export.");
+        return;
+      }
+
+      // Build CSV Headers
+      let csv = "Product ID,Product Title,Readiness Status,Issues Detected,Agent Readiness Notes\n";
+
+      // Map through products and extract missing enrichments
+      products.forEach((p) => {
+        const id = p.product_id || "Unknown";
+        const title = `"${(p.title || "").replace(/"/g, '""')}"`;
+        
+        const missing = p.missing_enrichments || [];
+        
+        // If no missing enrichments, mark as Ready
+        const status = missing.length === 0 ? "Agent Ready" : "Needs Work";
+        
+        const issues = missing.map((m) => m.enrichment).join(" | ");
+        const descriptions = missing.map((m) => m.why_it_matters_for_agents).join(" | ");
+
+        csv += `${id},${title},${status},"${issues.replace(/"/g, '""')}","${descriptions.replace(/"/g, '""')}"\n`;
+      });
+
+      triggerDownload(csv, `audit-results-${new Date().toISOString().split('T')[0]}.csv`);
     } catch (error) {
-      console.error("Unable to reset settings:", error);
-      alert("Unable to reset settings.");
+      console.error("Export failed:", error);
+      alert(error.message || "Failed to export audit results.");
+    } finally {
+      setIsExporting(false);
     }
   };
 
-  const storeLabel = shopName || shopDomain || "Shopify store";
+  const handleImportClick = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleFileUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    setIsImporting(true);
+
+    try {
+      const text = await file.text();
+      const parsedData = parseCSV(text);
+
+      if (parsedData.length === 0) {
+        throw new Error("The uploaded CSV is empty or invalid.");
+      }
+
+      // Send to backend for processing. 
+      // NOTE: You will need a corresponding endpoint on your FastAPI backend.
+      const response = await fetch(`${BACKEND_URL}/shopify-app/import-catalog`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shop_domain: shopDomain,
+          products: parsedData
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error("Backend rejected the CSV import.");
+      }
+
+      alert(`Successfully imported ${parsedData.length} products! Re-running audit recommended.`);
+      
+      // Optional: Automatically redirect to dashboard to run audit
+      // window.location.href = "/app";
+
+    } catch (error) {
+      console.error("Import failed:", error);
+      alert(error.message || "Failed to import CSV. Please check the format.");
+    } finally {
+      setIsImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = ""; // Reset input
+    }
+  };
 
   return (
     <main className="min-h-screen bg-[var(--app-bg)] px-5 py-8 sm:px-8">
@@ -194,36 +291,23 @@ export default function Settings({ onRelaunchTour }) {
         {/* Page heading */}
         <div className="mb-8">
           <div className="mb-2 flex items-center gap-2">
-            <SettingsIcon
-              size={22}
-              className="text-[var(--app-text)]"
-            />
-            <h1 className="text-2xl font-bold text-[var(--app-text)]">
-              Settings
-            </h1>
+            <SettingsIcon size={22} className="text-[var(--app-text)]" />
+            <h1 className="text-2xl font-bold text-[var(--app-text)]">Settings</h1>
           </div>
-
           <p className="text-sm text-[var(--app-muted)]">
-            Configure Shopify store access, automated audit
-            cadences, and machine-readable agent files.
+            Configure Shopify store access, automated audit cadences, and machine-readable agent files.
           </p>
         </div>
 
-        {/* Store */}
+        {/* Store Section */}
         <SettingsSection title="Store">
-          <SettingRow
-            title="Store Name"
-            description="Currently connected Shopify store"
-          >
+          <SettingRow title="Store Name" description="Currently connected Shopify store">
             <div className="max-w-full rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-4 py-2 text-sm font-semibold text-[var(--app-text)]">
               {storeLabel}
             </div>
           </SettingRow>
 
-          <SettingRow
-            title="Store Domain"
-            description="Primary Shopify store identifier"
-          >
+          <SettingRow title="Store Domain" description="Primary Shopify store identifier">
             {shopDomain ? (
               <a
                 href={`https://${shopDomain}`}
@@ -239,20 +323,11 @@ export default function Settings({ onRelaunchTour }) {
             )}
           </SettingRow>
 
-          <SettingRow
-            title="Shopify Connection"
-            description="Admin API connection and store access"
-          >
-            <StatusBadge
-              status={isConnected ? "Connected" : "Not connected"}
-              success={isConnected}
-            />
+          <SettingRow title="Shopify Connection" description="Admin API connection and store access">
+            <StatusBadge status={isConnected ? "Connected" : "Not connected"} success={isConnected} />
           </SettingRow>
 
-          <SettingRow
-            title="Shopify Plan"
-            description="Current subscription plan for this store"
-          >
+          <SettingRow title="Shopify Plan" description="Current subscription plan for this store">
             <div className="rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-4 py-2 text-sm font-medium text-[var(--app-text)]">
               {shopPlan}
             </div>
@@ -261,15 +336,10 @@ export default function Settings({ onRelaunchTour }) {
 
         {/* Audit settings */}
         <SettingsSection title="Audit Settings">
-          <SettingRow
-            title="Audit frequency"
-            description="How often agent crawlers re-evaluate your entire catalog"
-          >
+          <SettingRow title="Audit frequency" description="How often agent crawlers re-evaluate your entire catalog">
             <select
               value={settings.auditCadence}
-              onChange={(event) =>
-                updateSetting("auditCadence", event.target.value)
-              }
+              onChange={(event) => updateSetting("auditCadence", event.target.value)}
               className="min-w-52 rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-3 py-2 text-sm text-[var(--app-text)] outline-none focus:border-[var(--app-green)]"
             >
               <option value="manual">Manual</option>
@@ -279,48 +349,21 @@ export default function Settings({ onRelaunchTour }) {
             </select>
           </SettingRow>
 
-          <SettingRow
-            title="Automatic re-audit"
-            description="Re-scan items immediately whenever product taxonomy or inventory updates"
-          >
-            <Toggle
-              checked={settings.autoReaudit}
-              onChange={(value) =>
-                updateSetting("autoReaudit", value)
-              }
-            />
+          <SettingRow title="Automatic re-audit" description="Re-scan items immediately whenever product taxonomy or inventory updates">
+            <Toggle checked={settings.autoReaudit} onChange={(value) => updateSetting("autoReaudit", value)} />
           </SettingRow>
 
-          <SettingRow
-            title="Audit notifications"
-            description="Receive executive alerts when critical purchase blockers are flagged"
-          >
-            <Toggle
-              checked={settings.notifications}
-              onChange={(value) =>
-                updateSetting("notifications", value)
-              }
-            />
+          <SettingRow title="Audit notifications" description="Receive executive alerts when critical purchase blockers are flagged">
+            <Toggle checked={settings.notifications} onChange={(value) => updateSetting("notifications", value)} />
           </SettingRow>
 
-          <SettingRow
-            title="Audit Notification Email"
-            description="Email address used for audit notifications"
-          >
+          <SettingRow title="Audit Notification Email" description="Email address used for audit notifications">
             <div className="relative w-full sm:w-72">
-              <Mail
-                size={16}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--app-muted)]"
-              />
+              <Mail size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--app-muted)]" />
               <input
                 type="email"
                 value={settings.notificationEmail}
-                onChange={(event) =>
-                  updateSetting(
-                    "notificationEmail",
-                    event.target.value
-                  )
-                }
+                onChange={(event) => updateSetting("notificationEmail", event.target.value)}
                 placeholder="Enter notification email"
                 className="w-full rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] py-2 pl-9 pr-3 text-sm text-[var(--app-text)] outline-none focus:border-[var(--app-green)]"
               />
@@ -343,6 +386,63 @@ export default function Settings({ onRelaunchTour }) {
           )}
         </SettingsSection>
 
+        {/* ── FUNCTIONAL: Catalog Data & CSV Operations ── */}
+        <SettingsSection 
+          title="Catalog Data & CSV Operations" 
+          right={<span className="text-sm text-[var(--app-muted)]">Spreadsheet Import / Export</span>}
+        >
+          {/* Hidden input for file upload */}
+          <input 
+            type="file" 
+            accept=".csv" 
+            ref={fileInputRef} 
+            onChange={handleFileUpload} 
+            className="hidden" 
+          />
+
+          <SettingRow
+            title="Import Products from CSV"
+            description="Bulk upload products with GTINs, MPNs, specifications, and attributes for instant audit scoring."
+          >
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleDownloadTemplate}
+                className="inline-flex items-center gap-2 rounded-md border border-[var(--app-border)] bg-white px-4 py-2 text-sm font-semibold text-[var(--app-text)] transition-colors hover:bg-[var(--acr-panel)]"
+              >
+                <FileSpreadsheet size={16} className="text-[var(--app-muted)]" />
+                Download Template
+              </button>
+              <button
+                type="button"
+                onClick={handleImportClick}
+                disabled={isImporting}
+                className="inline-flex items-center gap-2 rounded-md border border-[var(--app-border)] bg-white px-4 py-2 text-sm font-semibold text-[var(--app-text)] transition-colors hover:bg-[var(--acr-panel)] disabled:opacity-50"
+              >
+                {isImporting ? <Loader2 size={16} className="animate-spin text-[var(--app-muted)]" /> : <Upload size={16} className="text-[var(--app-muted)]" />}
+                {isImporting ? "Importing..." : "Import CSV"}
+              </button>
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            title="Export Audit Results in CSV Format"
+            description="Download comprehensive spreadsheet reports including detected blockers, item readiness scores, and store summaries."
+          >
+            <div>
+              <button
+                type="button"
+                onClick={handleExportCSV}
+                disabled={isExporting}
+                className="inline-flex items-center gap-2 rounded-md border border-[var(--app-border)] bg-white px-4 py-2 text-sm font-semibold text-[var(--app-text)] transition-colors hover:bg-[var(--acr-panel)] disabled:opacity-50"
+              >
+                {isExporting ? <Loader2 size={16} className="animate-spin text-[var(--app-muted)]" /> : <Download size={16} className="text-[var(--app-muted)]" />}
+                {isExporting ? "Exporting..." : "Export Audit CSVs"}
+              </button>
+            </div>
+          </SettingRow>
+        </SettingsSection>
+
         <div className="pb-8 pt-6 text-center text-xs text-[var(--app-muted)]">
           Agentic Commerce Readiness · Powered by Propero
         </div>
@@ -351,6 +451,7 @@ export default function Settings({ onRelaunchTour }) {
   );
 }
 
+// Keep your existing helper components below
 function SettingsSection({ title, right, children }) {
   return (
     <section className="mb-6 overflow-hidden rounded-xl border border-[var(--app-border)] bg-white shadow-sm">
@@ -360,10 +461,7 @@ function SettingsSection({ title, right, children }) {
         </h2>
         {right}
       </div>
-
-      <div className="px-5">
-        {children}
-      </div>
+      <div className="px-5">{children}</div>
     </section>
   );
 }
@@ -372,29 +470,17 @@ function SettingRow({ title, description, children }) {
   return (
     <div className="flex flex-col gap-3 border-b border-[var(--app-border)] py-5 last:border-b-0 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
-        <h3 className="text-sm font-medium text-[var(--app-text)]">
-          {title}
-        </h3>
-        <p className="mt-1 max-w-2xl text-sm leading-5 text-[var(--app-muted)]">
-          {description}
-        </p>
+        <h3 className="text-sm font-medium text-[var(--app-text)]">{title}</h3>
+        <p className="mt-1 max-w-2xl text-sm leading-5 text-[var(--app-muted)]">{description}</p>
       </div>
-
-      <div className="w-full shrink-0 sm:w-auto">
-        {children}
-      </div>
+      <div className="w-full shrink-0 sm:w-auto">{children}</div>
     </div>
   );
 }
 
 function StatusBadge({ status, success = false }) {
   return (
-    <span
-      className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-semibold ${success
-        ? "border-green-200 bg-green-50 text-green-700"
-        : "border-[var(--app-border)] bg-[var(--acr-panel)] text-[var(--app-muted)]"
-        }`}
-    >
+    <span className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-semibold ${success ? "border-green-200 bg-green-50 text-green-700" : "border-[var(--app-border)] bg-[var(--acr-panel)] text-[var(--app-muted)]"}`}>
       {success && <CheckCircle2 size={15} />}
       {status}
     </span>
@@ -408,45 +494,9 @@ function Toggle({ checked, onChange }) {
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`relative h-6 w-11 rounded-full transition ${checked ? "bg-[var(--app-green)]" : "bg-gray-300"
-        }`}
+      className={`relative h-6 w-11 rounded-full transition ${checked ? "bg-[var(--app-green)]" : "bg-gray-300"}`}
     >
-      <span
-        className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition ${checked ? "left-6" : "left-1"
-          }`}
-      />
+      <span className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition ${checked ? "left-6" : "left-1"}`} />
     </button>
   );
-}
-
-function exportLatestReport() {
-  const stored = localStorage.getItem("acr_latest_report");
-
-  if (!stored) {
-    alert("No completed audit report is available to export.");
-    return;
-  }
-
-  try {
-    const report = JSON.parse(stored);
-    const blob = new Blob(
-      [JSON.stringify(report, null, 2)],
-      { type: "application/json;charset=utf-8" }
-    );
-
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-
-    link.href = url;
-    link.download = "agentic-commerce-audit.json";
-
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-
-    URL.revokeObjectURL(url);
-  } catch (error) {
-    console.error("Unable to export report:", error);
-    alert("Unable to export the latest report.");
-  }
 }

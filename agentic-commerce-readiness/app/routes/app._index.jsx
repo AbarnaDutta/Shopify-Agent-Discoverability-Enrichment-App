@@ -1,7 +1,7 @@
 // app/routes/app._index.jsx
 import PropTypes from "prop-types";
 import { Fragment, useEffect, useRef, useState } from "react";
-import { useFetcher, useNavigate } from "react-router";
+import { useFetcher, useNavigate, Link } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 
@@ -80,7 +80,7 @@ export const action = async ({ request }) => {
 
   const submittedEmail = formData.get("notificationEmail");
 
-// email part where if validation fails it returns an error message to the user
+  // email part where if validation fails it returns an error message to the user
 
   let email =
     typeof submittedEmail === "string"
@@ -93,9 +93,9 @@ export const action = async ({ request }) => {
       error: "Please enter a valid notification email in Settings.",
     };
   }
-if (!email) {
-  try {
-    const shopResponse = await admin.graphql(`
+  if (!email) {
+    try {
+      const shopResponse = await admin.graphql(`
       query StoreEmail {
         shop {
           email
@@ -103,23 +103,23 @@ if (!email) {
       }
     `);
 
-    const result = await shopResponse.json();
-    email = result.data?.shop?.email;
+      const result = await shopResponse.json();
+      email = result.data?.shop?.email;
 
-    if (result.errors?.length || !email) {
+      if (result.errors?.length || !email) {
+        return {
+          ok: false,
+          error: "Unable to retrieve the store email.",
+        };
+      }
+    } catch {
       return {
         ok: false,
-        error: "Unable to retrieve the store email.",
+        error: "Could not fetch the store email from Shopify.",
       };
     }
-  } catch {
-    return {
-      ok: false,
-      error: "Could not fetch the store email from Shopify.",
-    };
   }
-}
-  
+
 
   let response;
 
@@ -1555,14 +1555,23 @@ export default function Index({
                 </div>
               </div>
 
-              <button
-                type="button"
-                className="w-full shrink-0 cursor-pointer rounded-full border-none bg-[#111111] px-8 py-4 text-base font-bold text-white transition-colors hover:bg-[#222222] disabled:cursor-not-allowed disabled:opacity-60 md:w-auto"
-                onClick={handleRunAudit}
-                disabled={isRunning}
-              >
-                {isRunning ? "Running…" : "Run Audit"}
-              </button>
+              <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto">
+                <Link
+                  to="/app/know-more"
+                  className="w-full sm:w-auto shrink-0 rounded-full border border-[#E1E3E5] bg-white px-8 py-4 text-base font-bold text-[#202223] transition-colors hover:bg-[#F8F9FA] text-center flex items-center justify-center"
+                >
+                  Know More
+                </Link>
+
+                <button
+                  type="button"
+                  className="w-full sm:w-auto shrink-0 cursor-pointer rounded-full border-none bg-[#111111] px-8 py-4 text-base font-bold text-white transition-colors hover:bg-[#222222] disabled:cursor-not-allowed disabled:opacity-60"
+                  onClick={handleRunAudit}
+                  disabled={isRunning}
+                >
+                  {isRunning ? "Running…" : "Run Audit"}
+                </button>
+              </div>
             </div>
           </div>
 
