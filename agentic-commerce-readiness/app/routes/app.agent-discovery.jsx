@@ -187,6 +187,18 @@ function getFileContent(file, fallbackContent) {
   return "";
 }
 
+function formatContent(definition, content) {
+  if (!content) return "";
+  if (definition?.key === "ucp_manifest") {
+    try {
+      return JSON.stringify(JSON.parse(content), null, 2);
+    } catch {
+      return content;
+    }
+  }
+  return content;
+}
+
 function getFileDisplayUrl(shopDomain, definition, file) {
   return file?.url || getStoreUrl(shopDomain, definition.path);
 }
@@ -571,6 +583,17 @@ export default function AgentDiscovery() {
             </div>
           )}
 
+          {Object.values(files).some((f) => f?.status === "password_protected") && (
+            <div className="mt-5 flex items-start gap-3 rounded-lg border border-[#f0c3be] bg-[#fff2f0] px-4 py-3 text-sm text-[#c43222]">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <p>
+                Your storefront is password protected, so AI agents can't read agents.md,
+                llms.txt or llms-full.txt. Disable the password in Online Store &gt; Preferences,
+                then click Configure Agent Discovery to re-check.
+              </p>
+            </div>
+          )}
+
           {/* search */}
           <div className="relative mt-5 max-w-xs">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--app-muted)]" />
@@ -689,7 +712,7 @@ function DiscoveryCard({
           <div className="min-w-0">
             <h3 className="text-[17px] font-bold text-[var(--app-text)]">{definition.name}</h3>
             <p className="mt-1 text-sm text-[var(--app-muted)]">
-              {definition.name === "UCP" ? "Universal Commerce Protocol (UCP)" : definition.name}
+              {definition.title}
             </p>
           </div>
         </div>
@@ -766,7 +789,7 @@ DiscoveryCard.propTypes = {
 function DiscoveryPreviewModal({ item, onClose, onConfigure }) {
   const { definition, file, status, displayUrl, isLive } = item;
 
-  const content = getFileContent(file);
+  const content = formatContent(definition, getFileContent(file));
 
   const customization = getCustomizationText(file);
 

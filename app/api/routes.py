@@ -20,6 +20,9 @@ from app.services.report_builder import check_agent_discovery_readiness
 
 router = APIRouter()
 
+from app.api.bulk_fix import router as bulk_fix_router
+router.include_router(bulk_fix_router)
+
 
 class ShopifyAppReportRequest(BaseModel):
     email: str

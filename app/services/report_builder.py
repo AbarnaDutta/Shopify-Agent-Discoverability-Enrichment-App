@@ -9,8 +9,10 @@ import html
 import importlib
 import json
 import os
+import re
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 from typing import Any
 from pathlib import Path
 import time
@@ -2548,7 +2550,7 @@ def _enrich_issue(
     else:
         issue.setdefault("affected_variants", [])
         issue.setdefault("affected_options", [])
-    issue.setdefault("affected_images", [])
+        issue.setdefault("affected_images", [])
 
     # for consistency issues
     enriched_targets = []

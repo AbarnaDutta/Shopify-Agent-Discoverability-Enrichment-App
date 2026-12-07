@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Search, Package } from "lucide-react";
 import { useNavigate, useRouteLoaderData } from "react-router";
+import BulkFixImport from "../components/bulk-fix-import";
 
 function getProductStatus(product) {
   const issues = product.missing_enrichments || [];
@@ -63,6 +64,7 @@ export default function Products() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("All");
   const [page, setPage] = useState(1);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     if (!shopDomain) return;
@@ -99,7 +101,7 @@ export default function Products() {
     return () => {
       cancelled = true;
     };
-  }, [shopDomain]);
+  }, [shopDomain, reloadKey]);
 
   const products = report?.products || [];
 
@@ -147,7 +149,18 @@ export default function Products() {
             products appear here — not your full Shopify catalog.
           </p>
         </div>
+
+        <BulkFixImport
+          className="shrink-0"
+          onFinished={() => setReloadKey((k) => k + 1)}
+        />
       </div>
+
+      {error && (
+        <div className="rounded-lg border border-[#FFC9C5] bg-[#FFF0EF] px-4 py-3 text-xs text-[#D72C0D]">
+          {error}
+        </div>
+      )}
 
       {/* Metric cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -232,7 +245,7 @@ export default function Products() {
                     >
                       <td className="py-4 px-6">
                         <div className="flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-md border border-[#E1E3E5] bg-[#F1F2F3] flex items-center justify-center shrink-0">
+                          <div className="w-10 h-10 rounded-md border border-[#E1E3E5] bg-[#F1F2F3] flex items-center justify-center shrink-0 overflow-hidden">
                             {product.image_url ? (
                               <img
                                 src={product.image_url}

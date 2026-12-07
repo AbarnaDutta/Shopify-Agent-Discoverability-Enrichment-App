@@ -1,10 +1,10 @@
 # app/main.py
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles  
-from fastapi.responses import FileResponse   
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
-from pathlib import Path                     
+from pathlib import Path
 
 
 from app.api.routes import router
@@ -16,7 +16,7 @@ from app.core.database import init_db
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # start background worker on application startup
-    init_db()                               
+    init_db()
     job_queue.start()
     try:
         yield
@@ -35,14 +35,25 @@ app.add_middleware(
 )
 app.include_router(router, prefix="/api")
 app.include_router(admin_router)
+
 static_dir = Path(__file__).parent.parent / "frontend"
 if static_dir.exists():
     app.mount("/frontend", StaticFiles(directory=str(static_dir)), name="static")
+
 
 @app.get("/")
 async def serve_frontend():
     return FileResponse(str(static_dir / "index.html"))
 
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse(str(static_dir / "favicon.ico"), media_type="image/x-icon")
+
+
+@app.get("/apple-touch-icon.png", include_in_schema=False)
+async def apple_touch_icon():
+    return FileResponse(str(static_dir / "apple-touch-icon.png"), media_type="image/png")
 
 
 if __name__ == "__main__":
