@@ -2,6 +2,7 @@ __MACOSX/
 __pycache__/
 *.py[cod]
 .venv/
+venv/
 .env
 products.json
 agent_enrichment_report.json
@@ -12,6 +13,7 @@ agent_enrichment_report.pdf
 .elasticbeanstalk/*
 !.elasticbeanstalk/*.cfg.yml
 !.elasticbeanstalk/*.global.yml
+eb.cmd
 
 # Shopify app generated files
 agentic-commerce-readiness/node_modules/

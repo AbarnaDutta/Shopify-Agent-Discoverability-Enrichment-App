@@ -1,0 +1,6 @@
+{
+  "files.watcherExclude": {
+    "**/.shopify/**": true,
+    "**/node_modules/**": true
+  }
+}
