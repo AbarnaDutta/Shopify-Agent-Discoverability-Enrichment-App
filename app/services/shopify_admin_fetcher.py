@@ -394,6 +394,7 @@ def fetch_products_admin(
     max_products: int | None,
     api_version: str,
     status: str | None = "active",
+    search: str | None = None,
 ) -> list[dict[str, Any]]:
     """Cursor-paginated product fetch. Only ACTIVE products by default:
     drafts/archived products are not sellable and must not be audited.
@@ -419,7 +420,13 @@ def fetch_products_admin(
         try:
             result = _graphql_request(
                 *creds, queries["products"],
-                {"cursor": cursor, "first": first, "query": f"status:{status}" if status else None},
+                {
+                    "cursor": cursor,
+                    "first": first,
+                    "query": " ".join(
+                        part for part in (f"status:{status}" if status else "", search or "") if part
+                    ) or None,
+                },
             )
         except ShopifyScopeError:
             if lean:

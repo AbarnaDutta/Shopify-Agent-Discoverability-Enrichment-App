@@ -23,6 +23,7 @@ from app.services.product_fetcher import (
 )
 from app.services.shopify_admin_fetcher import (
     ShopifyAdminAPIError,
+    ShopifyAuthError,
     fetch_products_admin,
     fetch_store_context_admin,
     fetch_store_policies,
@@ -41,6 +42,7 @@ from app.services.email_service import EmailService
 from app.integrations.email_clients.ses_mail import SESMail
 from app.services.job_repository import job_repo
 from app.services.audit_repository import audit_repo
+from app.services.settings_repository import settings_repo
 from dotenv import load_dotenv
 from app.services.audit_engine import audit_products
 
@@ -64,6 +66,7 @@ class ReportJob:
     source: str = "website"
     shop_domain: str | None = None
     access_token: str | None = None
+    send_report: bool = True
     status: str = "queued"
     created_at: str = field(default_factory=lambda: dt.datetime.now(dt.timezone.utc).isoformat() + "Z")
     updated_at: str = field(default_factory=lambda: dt.datetime.now(dt.timezone.utc).isoformat() + "Z")
@@ -108,6 +111,11 @@ _ERROR_CATALOGUE: list[tuple[type, str, str]] = [
         "There was an authentication issue with the AI provider. Please try again later — this is not an issue with your store URL.",
     ),
     (
+        ShopifyAuthError,
+        "shopify_auth_error",
+        "Shopify rejected the app's access token. Please reopen the app from your Shopify admin to reconnect, then run the audit again.",
+    ),
+    (
         EmptyStoreError,
         "empty_store",
         "Your store was found but has no publicly visible products. This usually means the catalogue is password-protected, products are set to draft, or the store hasn't launched yet.",
@@ -146,15 +154,25 @@ class JobQueue:
             worker.start()
         print(f"[JobQueue] Started {num_workers} workers")
 
-    def submit(self, email: str, store_url: str, language: str = "English", source: str = "website", shop_domain: str | None = None, access_token: str | None = None,) -> ReportJob:
+    def submit(
+        self,
+        email: str,
+        store_url: str,
+        language: str = "English",
+        source: str = "website",
+        shop_domain: str | None = None,
+        access_token: str | None = None,
+        send_report: bool = True,
+    ) -> ReportJob:
         job = ReportJob(
             job_id=str(uuid.uuid4()),
-            email=email.strip(),
+            email=(email or "").strip(),
             store_url=store_url,
             language=language,
             source=source,
             shop_domain=shop_domain,
             access_token=access_token,
+            send_report=send_report,
         )
         job_repo.create(job.job_id, job.email, job.store_url, job.language)
         with self._lock:
@@ -255,6 +273,7 @@ class JobQueue:
                     raise EmptyStoreError(
                         f"'{job.shop_domain}' has no products available through the Shopify Admin API."
                     )
+                settings_repo.refresh_token(job.shop_domain, job.access_token)
 
                 print(f"[JOB {job_id}] Fetching store context")
                 try:
@@ -340,14 +359,17 @@ class JobQueue:
                     print(f"[JOB {job_id}] Failed to record audit history (report still complete): {audit_error}")
                     traceback.print_exc()
 
-            try:
-                print(f"[JOB {job_id}] Sending email")
-                email_service.send_report_email(
-                    job.email, report, products, store_url, language=job.language
-                )
-                print(f"[JOB {job_id}] Email sent")
-            except Exception as email_error:
-                print(f"[JOB {job_id}] Email failed (report still complete): {email_error}")
+            if job.send_report and job.email:
+                try:
+                    print(f"[JOB {job_id}] Sending email")
+                    email_service.send_report_email(
+                        job.email, report, products, store_url, language=job.language
+                    )
+                    print(f"[JOB {job_id}] Email sent")
+                except Exception as email_error:
+                    print(f"[JOB {job_id}] Email failed (report still complete): {email_error}")
+            else:
+                print(f"[JOB {job_id}] Report email skipped (notifications disabled)")
 
             self._update_job(job_id, status="completed")
 
@@ -356,6 +378,12 @@ class JobQueue:
             traceback.print_exc()
             error_type, user_message = _classify_exception(error)
             self._update_job(job_id, status="failed", error=user_message, error_type=error_type)
+
+            if isinstance(error, ShopifyAuthError) and job.shop_domain:
+                try:
+                    settings_repo.clear_token(job.shop_domain, only_if_token=job.access_token)
+                except Exception as clear_error:
+                    print(f"[JOB {job_id}] Could not clear stale token: {clear_error}")
 
         finally:
             if effective_provider:

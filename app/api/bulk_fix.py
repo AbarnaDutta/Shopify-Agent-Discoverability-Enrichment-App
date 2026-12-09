@@ -29,6 +29,7 @@ from app.services.audit_repository import audit_repo
 from app.services.fix_engine import FixEngine, _is_valid_gtin
 from app.services.issue_registry import get_issue_definition
 from app.services.shopify_admin_fetcher import ShopifyAdminAPIError
+from app.services.product_reaudit import mark_recent_fix
 
 router = APIRouter(prefix="/bulk-fix", tags=["bulk-fix"])
 
@@ -37,7 +38,7 @@ router = APIRouter(prefix="/bulk-fix", tags=["bulk-fix"])
 # ---------------------------------------------------------------------
 
 JOB_DIR = Path(os.getenv("BULK_FIX_JOB_DIR", "/tmp/bulk_fix_jobs"))
-REF_SECRET = os.getenv("BULK_FIX_SECRET", "propero-bulk-fix-change-me").encode()
+REF_SECRET = os.getenv("BULK_FIX_SECRET", "bulk-fix").encode()
 STALE_AFTER_SECONDS = 180
 KEEP_JOBS_PER_SHOP = 20
 MAX_CSV_BYTES = 5 * 1024 * 1024
@@ -640,6 +641,7 @@ def _run_job(job: dict[str, Any], tasks: list[dict[str, Any]], token: str) -> No
                 outcome = _execute(engine, t, shop, token)
                 if outcome.get("success") is True:
                     result.update(status="success", message=outcome.get("message") or "Saved.")
+                    mark_recent_fix(shop, t["product_id"])
                     _mark_applied(t["issue_id"], t["product_id"])
                 else:
                     result.update(status="failed", message=outcome.get("message") or "Fix was not applied.")

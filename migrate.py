@@ -18,8 +18,10 @@ if engine is None:
 
 Base.metadata.create_all(bind=engine)
 print(
-    "OK: ensured tables exist — report_requests, stores, audits, "
-    "audit_products, audit_store_recommendations, audit_agent_discovery"
+    "OK: ensured tables exist — "
+    "report_requests, stores, store_settings, audits, "
+    "audit_products, audit_store_recommendations, "
+    "audit_agent_discovery, audit_issues"
 )
 
 # --- Step 2: legacy column backfill (no-op on a fresh database) ---

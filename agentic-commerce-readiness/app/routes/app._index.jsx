@@ -63,6 +63,18 @@ export const loader = async ({ request }) => {
   };
 };
 
+async function loadBackendSettings(shopDomain) {
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/settings?shop_domain=${encodeURIComponent(shopDomain)}`
+    );
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export const action = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
 
@@ -70,80 +82,57 @@ export const action = async ({ request }) => {
   const accessToken = session?.accessToken;
 
   if (!shopDomain || !accessToken) {
-    return {
-      ok: false,
-      error: "Shopify session is missing.",
-    };
+    return { ok: false, error: "Shopify session is missing." };
   }
 
-  const formData = await request.formData();
+  const settings = await loadBackendSettings(shopDomain);
 
-  const submittedEmail = formData.get("notificationEmail");
+  const sendReport = settings ? settings.notifications_enabled === true : true;
+  const language = settings?.language || "English";
 
-  // email part where if validation fails it returns an error message to the user
+  let email = "";
 
-  let email =
-    typeof submittedEmail === "string"
-      ? submittedEmail.trim()
-      : "";
+  if (sendReport) {
+    email =
+      typeof settings?.notification_email === "string"
+        ? settings.notification_email.trim()
+        : "";
 
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return {
-      ok: false,
-      error: "Please enter a valid notification email in Settings.",
-    };
-  }
-  if (!email) {
-    try {
-      const shopResponse = await admin.graphql(`
-      query StoreEmail {
-        shop {
-          email
+    if (!email) {
+      try {
+        const shopResponse = await admin.graphql(`
+          query StoreEmail {
+            shop { email }
+          }
+        `);
+        const result = await shopResponse.json();
+        email = result.data?.shop?.email || "";
+
+        if (result.errors?.length || !email) {
+          return { ok: false, error: "Unable to retrieve the store email." };
         }
+      } catch {
+        return { ok: false, error: "Could not fetch the store email from Shopify." };
       }
-    `);
-
-      const result = await shopResponse.json();
-      email = result.data?.shop?.email;
-
-      if (result.errors?.length || !email) {
-        return {
-          ok: false,
-          error: "Unable to retrieve the store email.",
-        };
-      }
-    } catch {
-      return {
-        ok: false,
-        error: "Could not fetch the store email from Shopify.",
-      };
     }
   }
-
 
   let response;
 
   try {
-    response = await fetch(
-      `${BACKEND_URL}/shopify-app/report-requests`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          email,
-          shop_domain: shopDomain,
-          access_token: accessToken,
-          language: "English",
-        }),
-      }
-    );
+    response = await fetch(`${BACKEND_URL}/shopify-app/report-requests`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: sendReport ? email : null,
+        send_report: sendReport,
+        shop_domain: shopDomain,
+        access_token: accessToken,
+        language,
+      }),
+    });
   } catch (err) {
-    return {
-      ok: false,
-      error: `Could not reach backend: ${err.message}`,
-    };
+    return { ok: false, error: `Could not reach backend: ${err.message}` };
   }
 
   const responseText = await response.text();
@@ -156,15 +145,9 @@ export const action = async ({ request }) => {
   }
 
   try {
-    return {
-      ok: true,
-      job: JSON.parse(responseText),
-    };
+    return { ok: true, job: JSON.parse(responseText) };
   } catch {
-    return {
-      ok: false,
-      error: "Backend returned an invalid response.",
-    };
+    return { ok: false, error: "Backend returned an invalid response." };
   }
 };
 
@@ -1280,27 +1263,7 @@ export default function Index({
       submit: "active",
     }));
 
-    let notificationEmail = "";
-
-    try {
-      const stored = localStorage.getItem(
-        `acr_settings:${shopDomain}`
-      );
-
-      const savedSettings = stored ? JSON.parse(stored) : null;
-
-      notificationEmail =
-        typeof savedSettings?.notificationEmail === "string"
-          ? savedSettings.notificationEmail.trim()
-          : "";
-    } catch (error) {
-      console.warn("Unable to read notification settings:", error);
-    }
-
-    fetcher.submit(
-      { notificationEmail },
-      { method: "post" }
-    );
+    fetcher.submit({}, { method: "post" });
   }
 
   useEffect(() => {

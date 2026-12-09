@@ -1,4 +1,5 @@
 # app/main.py
+import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -10,19 +11,19 @@ from pathlib import Path
 from app.api.routes import router
 from app.api.admin import admin_router
 from app.services.jobs import job_queue
+from app.services.auto_audit import auto_audit_loop
 from app.core.database import init_db
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # start background worker on application startup
     init_db()
     job_queue.start()
+    auto_audit_task = asyncio.create_task(auto_audit_loop())
     try:
         yield
     finally:
-        # no explicit shutdown action required for job_queue
-        pass
+        auto_audit_task.cancel()
 
 
 app = FastAPI(title="Shopify Agent Enrichment App", lifespan=lifespan)

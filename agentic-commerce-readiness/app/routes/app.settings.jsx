@@ -1,36 +1,46 @@
-import { useLoaderData } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  Bell,
-  Bot,
-  CalendarClock,
+  AlertTriangle,
   CheckCircle2,
-  Database,
   ExternalLink,
-  FileSpreadsheet,
+  Languages,
   Mail,
-  RefreshCw,
-  Save,
   Settings as SettingsIcon,
-  Sparkles,
-  Store,
-  Upload,
-  Download,
-  Loader2,
 } from "lucide-react";
 
 const BACKEND_URL = "https://geo.properoapps.in/api";
-const SETTINGS_KEY = "acr_settings";
+
+const LANGUAGES = [
+  "English",
+  "Spanish",
+  "French",
+  "German",
+  "Italian",
+  "Portuguese",
+  "Dutch",
+  "Hindi",
+  "Japanese",
+  "Korean",
+  "Chinese (Simplified)",
+  "Arabic",
+];
 
 const DEFAULT_SETTINGS = {
-  auditCadence: "weekly",
-  autoReaudit: true,
-  notifications: true,
-  notificationEmail: "",
-  agentDiscovery: true,
-  proxyStatus: true,
+  notifications_enabled: true,
+  notification_email: null,
+  language: "English",
+  auto_audit_enabled: false,
+  auto_audit_frequency: "monthly",
+  auto_reaudit_enabled: false,
+  next_auto_audit_at: null,
+  last_auto_audit_at: null,
 };
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// ── Server ──
 
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
@@ -39,6 +49,7 @@ export const loader = async ({ request }) => {
     throw new Response("Shopify session is missing.", { status: 401 });
   }
 
+  let shop;
   try {
     const response = await admin.graphql(`
       query SettingsStoreDetails {
@@ -46,260 +57,220 @@ export const loader = async ({ request }) => {
           name
           email
           myshopifyDomain
-          plan {
-            publicDisplayName
-          }
+          plan { publicDisplayName }
         }
       }
     `);
-
     const result = await response.json();
 
     if (result.errors?.length || !result.data?.shop) {
       console.error("Settings store query failed:", result.errors);
       throw new Response("Unable to fetch Shopify store details.", { status: 502 });
     }
-
-    const shop = result.data.shop;
-
-    return {
-      shopName: shop.name,
-      shopEmail: shop.email || " ",
-      shopDomain: shop.myshopifyDomain || session.shop,
-      shopPlan: shop.plan?.publicDisplayName || "Unavailable",
-      isConnected: true,
-    };
+    shop = result.data.shop;
   } catch (error) {
     console.error("Settings loader error:", error);
     if (error instanceof Response) throw error;
     throw new Response("Unable to load Shopify store details.", { status: 500 });
   }
+
+  const shopDomain = shop.myshopifyDomain || session.shop;
+
+  // Saved settings come from the backend (source of truth)
+  let settings = DEFAULT_SETTINGS;
+  let settingsError = false;
+  try {
+    const res = await fetch(
+      `${BACKEND_URL}/settings?shop_domain=${encodeURIComponent(shopDomain)}`
+    );
+    if (!res.ok) throw new Error(`Backend ${res.status}`);
+    settings = { ...DEFAULT_SETTINGS, ...(await res.json()) };
+  } catch (error) {
+    console.error("Could not load settings from backend:", error);
+    settingsError = true;
+  }
+
+  return {
+    shopName: shop.name,
+    shopEmail: shop.email || "",
+    shopDomain,
+    shopPlan: shop.plan?.publicDisplayName || "Unavailable",
+    isConnected: true,
+    settings,
+    settingsError,
+  };
 };
 
-// ── Helpers for CSV Operations ──
+export const action = async ({ request }) => {
+  const { session } = await authenticate.admin(request);
 
-function triggerDownload(csvContent, fileName) {
-  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.setAttribute("download", fileName);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-}
-
-// Simple CSV Parser to handle quotes and commas correctly
-function parseCSV(text) {
-  const lines = text.split(/\r\n|\n/);
-  const result = [];
-  if (lines.length < 1) return result;
-
-  // Parse headers
-  const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
-  
-  for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
-    
-    // Regex to split by comma, ignoring commas inside quotes
-    const row = lines[i].match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g) || [];
-    const obj = {};
-    headers.forEach((header, index) => {
-      let val = row[index] || "";
-      val = val.trim().replace(/^"|"$/g, '').replace(/""/g, '"'); // Remove outer quotes & unescape inner
-      obj[header] = val;
-    });
-    result.push(obj);
+  if (!session?.shop || !session?.accessToken) {
+    return { ok: false, error: "Shopify session is missing." };
   }
-  return result;
-}
 
-export default function Settings({ onRelaunchTour }) {
-  const loaderData = useLoaderData();
-  const fileInputRef = useRef(null);
+  const form = await request.formData();
 
-  const shopName = loaderData?.shopName || "Unavailable";
-  const shopDomain = loaderData?.shopDomain || "Unavailable";
-  const shopPlan = loaderData?.shopPlan || "Unavailable";
-  const isConnected = loaderData?.isConnected === true;
-  const shopEmail = loaderData?.shopEmail || "";
+  const notificationsEnabled = form.get("notificationsEnabled") === "true";
+  const notificationEmail = String(form.get("notificationEmail") || "").trim();
+  const language = String(form.get("language") || "English");
+  const autoAuditEnabled = form.get("autoAuditEnabled") === "true";
+  const autoReauditEnabled = form.get("autoReauditEnabled") === "true";
 
-  const settingsKey = `${SETTINGS_KEY}:${shopDomain}`;
+  if (notificationsEnabled && !EMAIL_RE.test(notificationEmail)) {
+    return { ok: false, error: "Please enter a valid notification email." };
+  }
+  if (!LANGUAGES.includes(language)) {
+    return { ok: false, error: "Unsupported language." };
+  }
 
-  const [settings, setSettings] = useState(() => ({
-    ...DEFAULT_SETTINGS,
-    notificationEmail: shopEmail,
-  }));
+  try {
+    const res = await fetch(`${BACKEND_URL}/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shop_domain: session.shop,
+        access_token: session.accessToken,
+        notifications_enabled: notificationsEnabled,
+        notification_email: notificationsEnabled ? notificationEmail : null,
+        language,
+        auto_audit_enabled: autoAuditEnabled,
+        auto_reaudit_enabled: autoReauditEnabled,
+      }),
+    });
 
-  const [saved, setSaved] = useState(false);
-  
-  // State for CSV operations
-  const [isImporting, setIsImporting] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-
-  useEffect(() => {
-    let storedSettings = {};
-    try {
-      const stored = localStorage.getItem(settingsKey);
-      storedSettings = stored ? JSON.parse(stored) : {};
-    } catch (error) {
-      console.error("Unable to load settings:", error);
+    if (!res.ok) {
+      let detail = `Backend error ${res.status}`;
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {
+        /* ignore */
+      }
+      return { ok: false, error: detail };
     }
 
-    setSettings({
-      ...DEFAULT_SETTINGS,
-      ...storedSettings,
-      notificationEmail: storedSettings?.notificationEmail?.trim() || shopEmail,
-    });
-  }, [shopEmail, settingsKey]);
+    return { ok: true, settings: await res.json() };
+  } catch (error) {
+    return { ok: false, error: `Could not reach backend: ${error.message}` };
+  }
+};
 
-  const updateSetting = (key, value) => {
-    setSettings((previous) => ({ ...previous, [key]: value }));
-    setSaved(false);
+// ── Page ──
+
+export default function Settings() {
+  const loaderData = useLoaderData();
+  const fetcher = useFetcher();
+
+  const {
+    shopName,
+    shopDomain,
+    shopPlan,
+    isConnected,
+    shopEmail,
+    settings: savedSettings,
+    settingsError,
+  } = loaderData;
+
+  const [notificationsEnabled, setNotificationsEnabled] = useState(
+    savedSettings.notifications_enabled
+  );
+  const [notificationEmail, setNotificationEmail] = useState(
+    savedSettings.notification_email || shopEmail
+  );
+  const [language, setLanguage] = useState(savedSettings.language);
+  const [autoAuditEnabled, setAutoAuditEnabled] = useState(
+    savedSettings.auto_audit_enabled
+  );
+  const [autoReauditEnabled, setAutoReauditEnabled] = useState(
+    savedSettings.auto_reaudit_enabled
+  );
+
+  const [showSaved, setShowSaved] = useState(false);
+  const [localError, setLocalError] = useState("");
+
+  const isSaving = fetcher.state !== "idle";
+  const serverError = fetcher.data && !fetcher.data.ok ? fetcher.data.error : "";
+  const nextRun =
+    fetcher.data?.ok && fetcher.data.settings
+      ? fetcher.data.settings.next_auto_audit_at
+      : savedSettings.next_auto_audit_at;
+
+  useEffect(() => {
+    if (fetcher.data?.ok) {
+      setShowSaved(true);
+      const timer = window.setTimeout(() => setShowSaved(false), 2500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [fetcher.data]);
+
+  const markDirty = () => {
+    setShowSaved(false);
+    setLocalError("");
   };
 
-  const saveSettings = () => {
-    const notificationEmail = settings.notificationEmail.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(notificationEmail)) {
-      alert("Please enter a valid notification email.");
+  const handleNotificationsToggle = (value) => {
+    markDirty();
+    setNotificationsEnabled(value);
+    if (value && !notificationEmail.trim()) {
+      setNotificationEmail(shopEmail);
+    }
+  };
+
+  const handleSave = () => {
+    const email = notificationEmail.trim();
+
+    if (notificationsEnabled && !EMAIL_RE.test(email)) {
+      setLocalError("Please enter a valid notification email.");
       return;
     }
 
-    const nextSettings = { ...settings, notificationEmail };
-    try {
-      localStorage.setItem(settingsKey, JSON.stringify(nextSettings));
-      setSettings(nextSettings);
-      setSaved(true);
-      window.setTimeout(() => setSaved(false), 2500);
-    } catch (error) {
-      console.error("Unable to save settings:", error);
-      alert("Unable to save settings.");
-    }
+    setLocalError("");
+    fetcher.submit(
+      {
+        notificationsEnabled: String(notificationsEnabled),
+        notificationEmail: email,
+        language,
+        autoAuditEnabled: String(autoAuditEnabled),
+        autoReauditEnabled: String(autoReauditEnabled),
+      },
+      { method: "post" }
+    );
   };
 
   const storeLabel = shopName || shopDomain || "Shopify store";
-
-  // ── CSV Operations ──
-
-  const handleDownloadTemplate = () => {
-    // Basic template for bulk upload
-    const template = "product_id,title,gtin_mpn,specifications\n" +
-                     "gid://shopify/Product/123456789,Example Product,0123456789012,\"Material: Cotton, Size: Large\"";
-    triggerDownload(template, "catalog-import-template.csv");
-  };
-
-  const handleExportCSV = async () => {
-    if (!shopDomain || isExporting) return;
-    setIsExporting(true);
-
-    try {
-      // Fetch the freshest data directly from the backend
-      const response = await fetch(`${BACKEND_URL}/audits/latest?shop_domain=${encodeURIComponent(shopDomain)}`);
-      
-      if (!response.ok) {
-        throw new Error("Could not fetch the latest audit report.");
-      }
-
-      const data = await response.json();
-      const products = data.products || [];
-      
-      if (products.length === 0) {
-        alert("No products found in the latest audit to export.");
-        return;
-      }
-
-      // Build CSV Headers
-      let csv = "Product ID,Product Title,Readiness Status,Issues Detected,Agent Readiness Notes\n";
-
-      // Map through products and extract missing enrichments
-      products.forEach((p) => {
-        const id = p.product_id || "Unknown";
-        const title = `"${(p.title || "").replace(/"/g, '""')}"`;
-        
-        const missing = p.missing_enrichments || [];
-        
-        // If no missing enrichments, mark as Ready
-        const status = missing.length === 0 ? "Agent Ready" : "Needs Work";
-        
-        const issues = missing.map((m) => m.enrichment).join(" | ");
-        const descriptions = missing.map((m) => m.why_it_matters_for_agents).join(" | ");
-
-        csv += `${id},${title},${status},"${issues.replace(/"/g, '""')}","${descriptions.replace(/"/g, '""')}"\n`;
-      });
-
-      triggerDownload(csv, `audit-results-${new Date().toISOString().split('T')[0]}.csv`);
-    } catch (error) {
-      console.error("Export failed:", error);
-      alert(error.message || "Failed to export audit results.");
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const handleImportClick = () => {
-    fileInputRef.current?.click();
-  };
-
-  const handleFileUpload = async (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    setIsImporting(true);
-
-    try {
-      const text = await file.text();
-      const parsedData = parseCSV(text);
-
-      if (parsedData.length === 0) {
-        throw new Error("The uploaded CSV is empty or invalid.");
-      }
-
-      // Send to backend for processing. 
-      // NOTE: You will need a corresponding endpoint on your FastAPI backend.
-      const response = await fetch(`${BACKEND_URL}/shopify-app/import-catalog`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          shop_domain: shopDomain,
-          products: parsedData
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error("Backend rejected the CSV import.");
-      }
-
-      alert(`Successfully imported ${parsedData.length} products! Re-running audit recommended.`);
-      
-      // Optional: Automatically redirect to dashboard to run audit
-      // window.location.href = "/app";
-
-    } catch (error) {
-      console.error("Import failed:", error);
-      alert(error.message || "Failed to import CSV. Please check the format.");
-    } finally {
-      setIsImporting(false);
-      if (fileInputRef.current) fileInputRef.current.value = ""; // Reset input
-    }
-  };
+  const nextRunLabel = nextRun
+    ? new Date(nextRun).toLocaleDateString(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+      })
+    : null;
 
   return (
     <main className="min-h-screen bg-[var(--app-bg)] px-5 py-8 sm:px-8">
       <div className="mx-auto max-w-5xl">
-
-        {/* Page heading */}
         <div className="mb-8">
           <div className="mb-2 flex items-center gap-2">
             <SettingsIcon size={22} className="text-[var(--app-text)]" />
             <h1 className="text-2xl font-bold text-[var(--app-text)]">Settings</h1>
           </div>
           <p className="text-sm text-[var(--app-muted)]">
-            Configure Shopify store access, automated audit cadences, and machine-readable agent files.
+            Configure store access, report delivery, automatic audits and re-audits.
           </p>
         </div>
 
-        {/* Store Section */}
+        {settingsError && (
+          <div
+            role="alert"
+            className="mb-6 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+          >
+            <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+            Could not load your saved settings. Saving is disabled so existing settings
+            aren&apos;t overwritten — please refresh the page.
+          </div>
+        )}
+
+        {/* Store */}
         <SettingsSection title="Store">
           <SettingRow title="Store Name" description="Currently connected Shopify store">
             <div className="max-w-full rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-4 py-2 text-sm font-semibold text-[var(--app-text)]">
@@ -334,113 +305,131 @@ export default function Settings({ onRelaunchTour }) {
           </SettingRow>
         </SettingsSection>
 
-        {/* Audit settings */}
-        <SettingsSection title="Audit Settings">
-          <SettingRow title="Audit frequency" description="How often agent crawlers re-evaluate your entire catalog">
-            <select
-              value={settings.auditCadence}
-              onChange={(event) => updateSetting("auditCadence", event.target.value)}
-              className="min-w-52 rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-3 py-2 text-sm text-[var(--app-text)] outline-none focus:border-[var(--app-green)]"
+        {/* Report delivery */}
+        <SettingsSection title="Report Delivery">
+          <SettingRow
+            title="Email PDF report after audit"
+            description="Receive the PDF report by email whenever an audit completes."
+          >
+            <Toggle
+              label="Email PDF report after audit"
+              checked={notificationsEnabled}
+              onChange={handleNotificationsToggle}
+            />
+          </SettingRow>
+
+          {notificationsEnabled && (
+            <SettingRow
+              title="Report Email"
+              description="Defaults to your store admin email. Change it to send reports somewhere else."
             >
-              <option value="manual">Manual</option>
-              <option value="daily">Daily</option>
-              <option value="weekly">Weekly (Recommended)</option>
-              <option value="monthly">Monthly</option>
-            </select>
-          </SettingRow>
+              <div className="relative w-full sm:w-72">
+                <Mail
+                  size={16}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--app-muted)]"
+                />
+                <input
+                  type="email"
+                  value={notificationEmail}
+                  onChange={(event) => {
+                    markDirty();
+                    setNotificationEmail(event.target.value);
+                  }}
+                  placeholder="Enter report email"
+                  className="w-full rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] py-2 pl-9 pr-3 text-sm text-[var(--app-text)] outline-none focus:border-[var(--app-green)]"
+                />
+              </div>
+            </SettingRow>
+          )}
 
-          <SettingRow title="Automatic re-audit" description="Re-scan items immediately whenever product taxonomy or inventory updates">
-            <Toggle checked={settings.autoReaudit} onChange={(value) => updateSetting("autoReaudit", value)} />
-          </SettingRow>
-
-          <SettingRow title="Audit notifications" description="Receive executive alerts when critical purchase blockers are flagged">
-            <Toggle checked={settings.notifications} onChange={(value) => updateSetting("notifications", value)} />
-          </SettingRow>
-
-          <SettingRow title="Audit Notification Email" description="Email address used for audit notifications">
+          <SettingRow
+            title="Report Language"
+            description="Language used for audit recommendations and the PDF report."
+          >
             <div className="relative w-full sm:w-72">
-              <Mail size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--app-muted)]" />
-              <input
-                type="email"
-                value={settings.notificationEmail}
-                onChange={(event) => updateSetting("notificationEmail", event.target.value)}
-                placeholder="Enter notification email"
+              <Languages
+                size={16}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--app-muted)]"
+              />
+              <select
+                value={language}
+                onChange={(event) => {
+                  markDirty();
+                  setLanguage(event.target.value);
+                }}
                 className="w-full rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] py-2 pl-9 pr-3 text-sm text-[var(--app-text)] outline-none focus:border-[var(--app-green)]"
+              >
+                {LANGUAGES.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </SettingRow>
+        </SettingsSection>
+
+        {/* Automation */}
+        <SettingsSection title="Automation">
+          <SettingRow
+            title="Automatic audit"
+            description={
+              autoAuditEnabled && nextRunLabel
+                ? `Runs a full catalog audit every month. Next run: ${nextRunLabel}.`
+                : "Runs a full catalog audit automatically every month."
+            }
+          >
+            <div className="flex items-center gap-3">
+              <span className="rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-3 py-1 text-xs font-semibold text-[var(--app-muted)]">
+                Monthly
+              </span>
+              <Toggle
+                label="Automatic audit"
+                checked={autoAuditEnabled}
+                onChange={(value) => {
+                  markDirty();
+                  setAutoAuditEnabled(value);
+                }}
               />
             </div>
           </SettingRow>
-          <div className="mt-6 flex justify-end">
+
+          <SettingRow
+            title="Automatic re-audit"
+            description="When an already-audited product is updated in Shopify, re-audit that product automatically."
+          >
+            <Toggle
+              label="Automatic re-audit"
+              checked={autoReauditEnabled}
+              onChange={(value) => {
+                markDirty();
+                setAutoReauditEnabled(value);
+              }}
+            />
+          </SettingRow>
+
+          <div className="flex flex-col items-end gap-2 py-5">
             <button
               type="button"
-              onClick={saveSettings}
-              className="relative -top-2 rounded-md bg-[var(--app-green)] px-5 py-3 text-sm font-semibold text-white"
+              onClick={handleSave}
+              disabled={isSaving || settingsError}
+              className="rounded-md bg-[var(--app-green)] px-5 py-3 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Save Settings
+              {isSaving ? "Saving…" : "Save Settings"}
             </button>
+
+            {showSaved && (
+              <p role="status" className="text-sm text-green-700">
+                Settings saved successfully.
+              </p>
+            )}
+
+            {(localError || serverError) && (
+              <p role="alert" className="text-sm text-red-700">
+                {localError || serverError}
+              </p>
+            )}
           </div>
-
-          {saved && (
-            <p role="status" className="mt-3 text-right text-sm text-green-700">
-              Settings saved successfully.
-            </p>
-          )}
-        </SettingsSection>
-
-        {/* ── FUNCTIONAL: Catalog Data & CSV Operations ── */}
-        <SettingsSection 
-          title="Catalog Data & CSV Operations" 
-          right={<span className="text-sm text-[var(--app-muted)]">Spreadsheet Import / Export</span>}
-        >
-          {/* Hidden input for file upload */}
-          <input 
-            type="file" 
-            accept=".csv" 
-            ref={fileInputRef} 
-            onChange={handleFileUpload} 
-            className="hidden" 
-          />
-
-          <SettingRow
-            title="Import Products from CSV"
-            description="Bulk upload products with GTINs, MPNs, specifications, and attributes for instant audit scoring."
-          >
-            <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={handleDownloadTemplate}
-                className="inline-flex items-center gap-2 rounded-md border border-[var(--app-border)] bg-white px-4 py-2 text-sm font-semibold text-[var(--app-text)] transition-colors hover:bg-[var(--acr-panel)]"
-              >
-                <FileSpreadsheet size={16} className="text-[var(--app-muted)]" />
-                Download Template
-              </button>
-              <button
-                type="button"
-                onClick={handleImportClick}
-                disabled={isImporting}
-                className="inline-flex items-center gap-2 rounded-md border border-[var(--app-border)] bg-white px-4 py-2 text-sm font-semibold text-[var(--app-text)] transition-colors hover:bg-[var(--acr-panel)] disabled:opacity-50"
-              >
-                {isImporting ? <Loader2 size={16} className="animate-spin text-[var(--app-muted)]" /> : <Upload size={16} className="text-[var(--app-muted)]" />}
-                {isImporting ? "Importing..." : "Import CSV"}
-              </button>
-            </div>
-          </SettingRow>
-
-          <SettingRow
-            title="Export Audit Results in CSV Format"
-            description="Download comprehensive spreadsheet reports including detected blockers, item readiness scores, and store summaries."
-          >
-            <div>
-              <button
-                type="button"
-                onClick={handleExportCSV}
-                disabled={isExporting}
-                className="inline-flex items-center gap-2 rounded-md border border-[var(--app-border)] bg-white px-4 py-2 text-sm font-semibold text-[var(--app-text)] transition-colors hover:bg-[var(--acr-panel)] disabled:opacity-50"
-              >
-                {isExporting ? <Loader2 size={16} className="animate-spin text-[var(--app-muted)]" /> : <Download size={16} className="text-[var(--app-muted)]" />}
-                {isExporting ? "Exporting..." : "Export Audit CSVs"}
-              </button>
-            </div>
-          </SettingRow>
         </SettingsSection>
 
         <div className="pb-8 pt-6 text-center text-xs text-[var(--app-muted)]">
@@ -451,7 +440,8 @@ export default function Settings({ onRelaunchTour }) {
   );
 }
 
-// Keep your existing helper components below
+// ── Helpers ──
+
 function SettingsSection({ title, right, children }) {
   return (
     <section className="mb-6 overflow-hidden rounded-xl border border-[var(--app-border)] bg-white shadow-sm">
@@ -480,23 +470,36 @@ function SettingRow({ title, description, children }) {
 
 function StatusBadge({ status, success = false }) {
   return (
-    <span className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-semibold ${success ? "border-green-200 bg-green-50 text-green-700" : "border-[var(--app-border)] bg-[var(--acr-panel)] text-[var(--app-muted)]"}`}>
+    <span
+      className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-semibold ${
+        success
+          ? "border-green-200 bg-green-50 text-green-700"
+          : "border-[var(--app-border)] bg-[var(--acr-panel)] text-[var(--app-muted)]"
+      }`}
+    >
       {success && <CheckCircle2 size={15} />}
       {status}
     </span>
   );
 }
 
-function Toggle({ checked, onChange }) {
+function Toggle({ checked, onChange, label }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={label}
       onClick={() => onChange(!checked)}
-      className={`relative h-6 w-11 rounded-full transition ${checked ? "bg-[var(--app-green)]" : "bg-gray-300"}`}
+      className={`relative h-6 w-11 rounded-full transition ${
+        checked ? "bg-[var(--app-green)]" : "bg-gray-300"
+      }`}
     >
-      <span className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition ${checked ? "left-6" : "left-1"}`} />
+      <span
+        className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition ${
+          checked ? "left-6" : "left-1"
+        }`}
+      />
     </button>
   );
 }

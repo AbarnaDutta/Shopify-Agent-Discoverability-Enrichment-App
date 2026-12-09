@@ -7,7 +7,7 @@ import datetime as dt
 from contextlib import contextmanager
 from typing import Any, Generator
 
-from sqlalchemy import create_engine, Column, String, DateTime, Text, JSON
+from sqlalchemy import create_engine, Column, String, DateTime, Text, JSON, Boolean
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy import ForeignKey, Integer
@@ -59,6 +59,26 @@ class Store(Base):
         cascade="all, delete-orphan",
         order_by="Audit.created_at.desc()",
     )
+
+
+class StoreSettings(Base):
+    __tablename__ = "store_settings"
+
+    id                    = Column(String(36), primary_key=True)
+    store_id              = Column(String(36), ForeignKey("stores.id", ondelete="CASCADE"),
+                                   unique=True, nullable=False, index=True)
+    notifications_enabled = Column(Boolean, nullable=False, default=True)
+    notification_email    = Column(String(320), nullable=True)
+    language              = Column(String(64), nullable=False, default="English")
+    auto_audit_enabled    = Column(Boolean, nullable=False, default=False)
+    auto_audit_frequency  = Column(String(16), nullable=False, default="monthly")
+    auto_reaudit_enabled  = Column(Boolean, nullable=False, default=False)
+    access_token_enc      = Column(Text, nullable=True)
+    next_auto_audit_at    = Column(DateTime(timezone=True), nullable=True, index=True)
+    last_auto_audit_at    = Column(DateTime(timezone=True), nullable=True)
+    updated_at            = Column(DateTime(timezone=True), nullable=False,
+                                   default=lambda: dt.datetime.now(dt.timezone.utc),
+                                   onupdate=lambda: dt.datetime.now(dt.timezone.utc))
 
 
 class Audit(Base):

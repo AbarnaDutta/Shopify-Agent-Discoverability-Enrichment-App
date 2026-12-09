@@ -23,9 +23,13 @@ router = APIRouter()
 from app.api.bulk_fix import router as bulk_fix_router
 router.include_router(bulk_fix_router)
 
+from app.api.settings import router as settings_router
+router.include_router(settings_router)
+from app.services.product_reaudit import mark_recent_fix
 
 class ShopifyAppReportRequest(BaseModel):
-    email: str
+    email: str | None = None
+    send_report: bool = True
     shop_domain: str
     access_token: str
     language: str = "English"
@@ -75,7 +79,8 @@ def create_report_request(payload: ReportRequestCreate) -> QueueResponse:
 def create_shopify_app_report_request(
     payload: ShopifyAppReportRequest,
 ) -> QueueResponse:
-    _validate_email(payload.email)
+    if payload.send_report:
+        _validate_email(payload.email or "")
 
     if not payload.shop_domain.strip():
         raise HTTPException(status_code=422, detail="Shopify shop domain is required.")
@@ -86,12 +91,13 @@ def create_shopify_app_report_request(
     store_url = f"https://{payload.shop_domain.strip()}"
 
     job = job_queue.submit(
-        email=payload.email,
+        email=(payload.email or "").strip(),
         store_url=store_url,
         language=payload.language or "English",
         source="shopify_app",
         shop_domain=payload.shop_domain.strip(),
         access_token=payload.access_token.strip(),
+        send_report=payload.send_report,
     )
 
     return QueueResponse(
@@ -291,6 +297,7 @@ def fix_product_issue(payload: FixIssueRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
     if result.get("success") is True:
+        mark_recent_fix(shop_domain, product_id)
         _mark_product_issue_applied(payload.issue_id, product_id)
 
     return result

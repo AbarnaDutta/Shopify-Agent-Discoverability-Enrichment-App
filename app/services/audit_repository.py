@@ -492,5 +492,75 @@ class AuditRepository:
             "missing_enrichments": p.missing_enrichments,
         }
 
+    def product_exists(self, shop_domain: str, product_id: str) -> bool:
+        with safe_db("product_exists") as db:
+            if db is None:
+                return False
+            return (
+                db.query(AuditProduct.id)
+                .join(Audit, AuditProduct.audit_id == Audit.id)
+                .join(Store, Audit.store_id == Store.id)
+                .filter(
+                    Store.shop_domain == shop_domain,
+                    AuditProduct.product_id == str(product_id),
+                    Audit.status == "completed",
+                )
+                .first()
+                is not None
+            )
+
+    def replace_product_audit(
+        self,
+        shop_domain: str,
+        product_id: str,
+        product_entry: dict[str, Any],
+        issues: list[dict[str, Any]],
+    ) -> bool:
+        """Overwrite one product's audit result inside the latest audit that contains it."""
+        with safe_db("replace_product_audit") as db:
+            if db is None:
+                return False
+
+            row = (
+                db.query(AuditProduct)
+                .join(Audit, AuditProduct.audit_id == Audit.id)
+                .join(Store, Audit.store_id == Store.id)
+                .filter(
+                    Store.shop_domain == shop_domain,
+                    AuditProduct.product_id == str(product_id),
+                    Audit.status == "completed",
+                )
+                .order_by(Audit.created_at.desc())
+                .first()
+            )
+            if row is None:
+                return False
+
+            audit = db.query(Audit).filter(Audit.id == row.audit_id).one()
+            old_count = row.issue_count or 0
+            enrichments = product_entry.get("missing_enrichments") or []
+
+            row.title = product_entry.get("title") or row.title
+            row.image_url = product_entry.get("image_url") or row.image_url
+            row.score = product_entry.get("score")
+            row.issue_count = len(enrichments)
+            row.high_priority_count = sum(1 for r in enrichments if r.get("priority") == "high")
+            row.missing_enrichments = enrichments
+
+            (
+                db.query(AuditIssue)
+                .filter(
+                    AuditIssue.audit_id == audit.id,
+                    AuditIssue.product_id == str(product_id),
+                )
+                .delete(synchronize_session=False)
+            )
+            for issue in issues:
+                db.add(_issue_row(issue, audit.id, audit.store_id))
+
+            audit.issues_found = max(0, (audit.issues_found or 0) - old_count + len(enrichments))
+            db.commit()
+            return True
+
 
 audit_repo = AuditRepository()
