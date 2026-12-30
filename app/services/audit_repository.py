@@ -254,15 +254,11 @@ class AuditRepository:
                 else 0
             )
 
-            chunk_index_from_newest = total_pages - page
-            offset = chunk_index_from_newest * page_size
-
-            audits = (
-                query
-                .offset(offset)
-                .limit(page_size)
-                .all()
-            )
+            page_size = min(page_size, 50)
+            total_pages = (total + page_size - 1) // page_size
+            audits = []
+            if page <= total_pages:
+                audits = query.offset((total_pages - page) * page_size).limit(page_size).all()
 
             return {
                 "items": [
@@ -281,14 +277,15 @@ class AuditRepository:
                 "total_pages": total_pages,
             }
         
-    def get_audit_products(self, audit_id: str) -> list[dict[str, Any]]:
+    def get_audit_products(self, audit_id: str, shop_domain: str) -> list[dict[str, Any]]:
         with safe_db("get_audit_products") as db:
             if db is None:
                 return []
             audit = (
                 db.query(Audit)
+                .join(Store, Audit.store_id == Store.id)
                 .options(selectinload(Audit.products))
-                .filter(Audit.id == audit_id)
+                .filter(Audit.id == audit_id, Store.shop_domain == shop_domain)
                 .one_or_none()
             )
             if audit is None:

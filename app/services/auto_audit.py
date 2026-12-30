@@ -1,8 +1,10 @@
+#app/services/auto_audit.py
 import asyncio
 import datetime as dt
 import logging
 
 from app.services.jobs import job_queue
+from app.services.shopify_tokens import fresh_token
 from app.services.settings_repository import settings_repo
 
 logger = logging.getLogger(__name__)
@@ -18,19 +20,21 @@ def run_due_audits() -> int:
         try:
             email = item["notification_email"] or item["store_email"] or ""
             send_report = bool(item["notifications_enabled"] and email)
-
+            token = fresh_token(item["shop_domain"])
             job_queue.submit(
                 email=email if send_report else "",
                 store_url=f"https://{item['shop_domain']}",
                 language=item["language"] or "English",
                 source="shopify_app",
                 shop_domain=item["shop_domain"],
-                access_token=item["access_token"],
+                access_token=token,
+                is_auto=True,
                 send_report=send_report,
             )
             started += 1
         except Exception:
             logger.exception("Auto audit failed to start for %s", item["shop_domain"])
+            settings_repo.retry_tomorrow(item["shop_domain"])
 
     return started
 

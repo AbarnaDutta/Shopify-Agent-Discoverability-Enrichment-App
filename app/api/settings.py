@@ -25,8 +25,7 @@ def _verify_token(shop_domain: str, token: str) -> None:
 router = APIRouter()
 
 SUPPORTED_LANGUAGES = {
-    "English", "Spanish", "French", "German", "Italian", "Portuguese", "Dutch",
-    "Hindi", "Japanese", "Korean", "Chinese (Simplified)", "Arabic",
+    "English", "German", "French", "Spanish", "Japanese",
 }
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -38,6 +37,7 @@ class SettingsPayload(BaseModel):
     notification_email: str | None = None
     language: str = "English"
     auto_audit_enabled: bool
+    auto_audit_frequency: str = "monthly"
     auto_reaudit_enabled: bool
 
 
@@ -65,17 +65,21 @@ def save_settings(payload: SettingsPayload) -> dict:
     if payload.notifications_enabled and (not email or not _EMAIL_RE.match(email)):
         raise HTTPException(status_code=422, detail="Please enter a valid notification email.")
 
-    result = settings_repo.save(
-        shop_domain,
-        payload.access_token.strip(),
-        {
-            "notifications_enabled": payload.notifications_enabled,
-            "notification_email": email if payload.notifications_enabled else None,
-            "language": payload.language,
-            "auto_audit_enabled": payload.auto_audit_enabled,
-            "auto_reaudit_enabled": payload.auto_reaudit_enabled,
-        },
-    )
+    try:
+        result = settings_repo.save(
+            shop_domain,
+            payload.access_token.strip(),
+            {
+                "notifications_enabled": payload.notifications_enabled,
+                "notification_email": email if payload.notifications_enabled else None,
+                "language": payload.language,
+                "auto_audit_enabled": payload.auto_audit_enabled,
+                "auto_audit_frequency": payload.auto_audit_frequency,
+                "auto_reaudit_enabled": payload.auto_reaudit_enabled,
+            },
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     if result is None:
         raise HTTPException(status_code=503, detail="Database unavailable. Settings not saved.")
     return result

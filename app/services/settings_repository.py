@@ -7,11 +7,34 @@ from typing import Any
 
 from cryptography.fernet import Fernet
 
-from app.core.database import Store, StoreSettings, safe_db
+from app.core.database import Store, StoreSettings, ShopPlan, safe_db
 from app.services.audit_repository import audit_repo
 
-AUTO_AUDIT_INTERVAL = dt.timedelta(days=30)  # "monthly"
+from app.services.plan_service import ALLOWED_AUTO_AUDIT_FREQUENCIES as AUTO_AUDIT_OPTIONS
 
+AUTO_AUDIT_INTERVALS = {
+    "monthly": dt.timedelta(days=30),
+    "weekly": dt.timedelta(days=7),
+    "daily": dt.timedelta(days=1),
+}
+
+
+def _get_plan_key(db, shop_domain: str) -> str:
+    plan_row = db.get(ShopPlan, shop_domain)
+    plan_key = (plan_row.plan if plan_row else "free").strip().lower()
+
+    if plan_key not in AUTO_AUDIT_OPTIONS:
+        return "free"
+
+    return plan_key
+
+
+def _allowed_frequencies(plan_key: str) -> tuple[str, ...]:
+    return AUTO_AUDIT_OPTIONS.get(plan_key, ("monthly",))
+
+
+def _next_audit_time(now: dt.datetime, frequency: str) -> dt.datetime:
+    return now + AUTO_AUDIT_INTERVALS[frequency]
 
 def _fernet() -> Fernet:
     return Fernet(os.environ["TOKEN_ENC_KEY"].encode())
@@ -55,17 +78,30 @@ def _serialize(row: StoreSettings | None) -> dict[str, Any]:
 
 class SettingsRepository:
     def get(self, shop_domain: str) -> dict[str, Any] | None:
-        """Returns defaults if nothing saved yet; None if DB unavailable."""
-        with safe_db("get_settings") as db:
+        """Returns settings and plan-specific frequency options."""
+        with safe_db("get_settings", reraise=True) as db:
             if db is None:
                 return None
+
             row = (
                 db.query(StoreSettings)
                 .join(Store, Store.id == StoreSettings.store_id)
                 .filter(Store.shop_domain == shop_domain)
                 .one_or_none()
             )
-            return _serialize(row)
+
+            plan_key = _get_plan_key(db, shop_domain)
+            settings = _serialize(row)
+
+            allowed = _allowed_frequencies(plan_key)
+
+            if settings["auto_audit_frequency"] not in allowed:
+                settings["auto_audit_frequency"] = "monthly"
+
+            settings["app_plan"] = plan_key
+            settings["available_auto_audit_frequencies"] = list(allowed)
+
+            return settings
 
     def get_token(self, shop_domain: str) -> str | None:
         with safe_db("get_settings_token") as db:
@@ -96,39 +132,73 @@ class SettingsRepository:
 
         now = dt.datetime.now(dt.timezone.utc)
 
-        with safe_db("save_settings") as db:
+        with safe_db("save_settings", reraise=True) as db:
             if db is None:
-                return None
+                raise RuntimeError("Database unavailable.")
 
             row = (
                 db.query(StoreSettings)
                 .filter(StoreSettings.store_id == store_id)
                 .one_or_none()
             )
+
             if row is None:
-                row = StoreSettings(id=str(uuid.uuid4()), store_id=store_id)
+                row = StoreSettings(
+                    id=str(uuid.uuid4()),
+                    store_id=store_id,
+                )
                 db.add(row)
 
+            plan_key = _get_plan_key(db, shop_domain)
+            allowed_frequencies = _allowed_frequencies(plan_key)
+
+            requested_frequency = (
+                data.get("auto_audit_frequency") or "monthly"
+            ).strip().lower()
+
+            if requested_frequency not in allowed_frequencies:
+                raise ValueError(
+                    f"Your {plan_key.capitalize()} plan supports these "
+                    f"automatic audit frequencies: "
+                    f"{', '.join(allowed_frequencies)}."
+                )
+
             was_auto_enabled = bool(row.auto_audit_enabled)
+            old_frequency = row.auto_audit_frequency or "monthly"
 
             row.notifications_enabled = data["notifications_enabled"]
             row.notification_email = data["notification_email"]
             row.language = data["language"]
             row.auto_audit_enabled = data["auto_audit_enabled"]
-            row.auto_audit_frequency = "monthly"
+            row.auto_audit_frequency = requested_frequency
             row.auto_reaudit_enabled = data["auto_reaudit_enabled"]
             row.access_token_enc = _encrypt(access_token)
 
             if row.auto_audit_enabled:
-                if not was_auto_enabled or row.next_auto_audit_at is None:
-                    row.next_auto_audit_at = now + AUTO_AUDIT_INTERVAL
+                # Schedule a new run when automation is enabled for the first
+                # time, has no scheduled run, or its frequency changes.
+                if (
+                    not was_auto_enabled
+                    or row.next_auto_audit_at is None
+                    or old_frequency != requested_frequency
+                ):
+                    row.next_auto_audit_at = _next_audit_time(
+                        now,
+                        requested_frequency,
+                    )
             else:
                 row.next_auto_audit_at = None
 
             db.commit()
             db.refresh(row)
-            return _serialize(row)
 
+            settings = _serialize(row)
+            settings["app_plan"] = plan_key
+            settings["available_auto_audit_frequencies"] = list(
+                allowed_frequencies
+            )
+
+            return settings
     def claim_due_audits(self, now: dt.datetime) -> list[dict[str, Any]]:
         """Atomically claim stores whose monthly audit is due (safe with multiple ECS tasks)."""
         claimed: list[dict[str, Any]] = []
@@ -159,6 +229,7 @@ class SettingsRepository:
                     "notification_email": row.notification_email,
                     "language": row.language,
                     "token_enc": row.access_token_enc,
+                    "frequency": row.auto_audit_frequency,
                 }
                 for row, shop_domain, store_email in due
             ]
@@ -172,7 +243,7 @@ class SettingsRepository:
                     )
                     .update(
                         {
-                            "next_auto_audit_at": now + AUTO_AUDIT_INTERVAL,
+                            "next_auto_audit_at": now + AUTO_AUDIT_INTERVALS.get(item["frequency"], AUTO_AUDIT_INTERVALS["monthly"]),
                             "last_auto_audit_at": now,
                         },
                         synchronize_session=False,
@@ -188,6 +259,16 @@ class SettingsRepository:
                     claimed.append(item)
 
         return claimed
+    
+    def retry_tomorrow(self, shop_domain: str) -> None:
+        with safe_db("retry_auto_audit") as db:
+            if db is None:
+                return
+            row = self._row_for_shop(db, shop_domain)
+            if row and row.auto_audit_enabled:
+                row.next_auto_audit_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
+                db.commit()
+
     def _row_for_shop(self, db, shop_domain: str):
         return (
             db.query(StoreSettings)
@@ -223,7 +304,7 @@ class SettingsRepository:
             
     def disable_for_shop(self, shop_domain: str) -> None:
         """App uninstalled: drop the token and switch all automation off."""
-        with safe_db("disable_settings_for_shop") as db:
+        with safe_db("disable_settings_for_shop", reraise=True) as db:
             if db is None:
                 return
             row = self._row_for_shop(db, shop_domain)

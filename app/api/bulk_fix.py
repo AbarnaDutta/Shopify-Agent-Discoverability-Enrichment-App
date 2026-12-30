@@ -105,7 +105,7 @@ class RowError(Exception):
 # ---------------------------------------------------------------------
 
 def _sign(raw: bytes) -> bytes:
-    return hmac.new(REF_SECRET, raw, hashlib.sha256).digest()[:8]
+    return hmac.new(REF_SECRET, raw, hashlib.sha256).digest()[:16]
 
 
 def _make_ref(shop: str, product_id: str, issue: dict[str, Any], action: str,
@@ -126,7 +126,7 @@ def _read_ref(ref: str, shop: str) -> list[str]:
     try:
         token = ref[3:]
         data = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
-        sig, raw = data[:8], data[8:]
+        sig, raw = data[:16], data[16:]
         if not hmac.compare_digest(sig, _sign(raw)):
             raise bad
         payload = json.loads(zlib.decompress(raw).decode("utf-8"))

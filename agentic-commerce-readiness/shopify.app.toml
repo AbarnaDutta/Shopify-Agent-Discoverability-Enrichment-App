@@ -2,11 +2,11 @@
 
 client_id = "a47ef4c53af02bacabba5485c62dc59e"
 name = "Agentic Commerce Readiness"
-application_url = "https://historiographical-rhiannon-cavalierly.ngrok-free.dev"
+application_url = "https://app.properoapps.in"
 embedded = true
 
 [build]
-automatically_update_urls_on_dev = true
+automatically_update_urls_on_dev = false
 include_config_on_deploy = true
 
 [webhooks]
@@ -21,19 +21,32 @@ api_version = "2026-10"
   topics = [ "products/update" ]
 
   [[webhooks.subscriptions]]
-  uri = "/webhooks/products/create"
-  topics = [ "products/create" ]
-
-  [[webhooks.subscriptions]]
   uri = "/webhooks/app/scopes_update"
   topics = [ "app/scopes_update" ]
 
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/customers/data_request"
+  compliance_topics = [ "customers/data_request" ]
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/customers/redact"
+  compliance_topics = [ "customers/redact" ]
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/shop/redact"
+  compliance_topics = [ "shop/redact" ]
+
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = "read_inventory,read_metaobjects,read_products,read_themes,write_inventory,write_metaobject_definitions,write_metaobjects,write_products,write_themes"
+scopes = "read_inventory,read_metaobjects,read_products,read_themes,write_inventory,write_metaobject_definitions,write_metaobjects,write_products,write_themes,read_publications"
+
+[network_access]
+# Required because the app has the write_themes scope.
+# [] means: the code this app puts on the online store contacts no outside servers.
+allowed_sources = []
 
 [auth]
-redirect_urls = [ "https://example.com/api/auth" ]
+redirect_urls = [ "https://app.properoapps.in/auth/callback" ]
 
 [shop.metafields.app.warning]
 name = "Store restriction disclosure"

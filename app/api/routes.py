@@ -4,11 +4,12 @@ import datetime as dt
 import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.api.schemas import QueueResponse, ReportRequestCreate, ReportRequestResponse
+from app.api.security import require_internal_secret
 from app.core.database import AuditIssue, Store, safe_db
 from app.services.audit_repository import audit_repo
 from app.services.fix_engine import FixEngine
@@ -18,13 +19,17 @@ from app.services.product_fetcher import InvalidStoreURLError, normalize_store_u
 from app.services.shopify_admin_fetcher import ShopifyAdminAPIError
 from app.services.report_builder import check_agent_discovery_readiness
 
+# Public website routes.
 router = APIRouter()
 
-from app.api.bulk_fix import router as bulk_fix_router
-router.include_router(bulk_fix_router)
+# Protected Shopify application routes.
+app_router = APIRouter(
+    dependencies=[Depends(require_internal_secret)]
+)
 
+from app.api.bulk_fix import router as bulk_fix_router
 from app.api.settings import router as settings_router
-router.include_router(settings_router)
+
 from app.services.product_reaudit import mark_recent_fix
 
 class ShopifyAppReportRequest(BaseModel):
@@ -75,7 +80,7 @@ def create_report_request(payload: ReportRequestCreate) -> QueueResponse:
     return QueueResponse(job_id=job.job_id, status="queued", message="Report request queued.")
 
 
-@router.post("/shopify-app/report-requests", response_model=QueueResponse)
+@app_router.post("/shopify-app/report-requests", response_model=QueueResponse)
 def create_shopify_app_report_request(
     payload: ShopifyAppReportRequest,
 ) -> QueueResponse:
@@ -107,12 +112,25 @@ def create_shopify_app_report_request(
     )
 
 
-@router.get("/report-requests/{job_id}", response_model=ReportRequestResponse)
+@router.get(
+    "/report-requests/{job_id}",
+    response_model=ReportRequestResponse,
+)
 def get_report_request(job_id: str) -> ReportRequestResponse:
+
     job = job_queue.get(job_id)
+
     if job is None:
-        raise HTTPException(status_code=404, detail="Report request not found.")
-    return ReportRequestResponse(**job_queue.serialize(job))
+        raise HTTPException(
+            status_code=404,
+            detail="Report request not found.",
+        )
+
+    data = job_queue.serialize(job)
+
+    data.pop("access_token", None)
+
+    return ReportRequestResponse(**data)
 
 
 # ---------------------------------------------------------------------
@@ -120,7 +138,7 @@ def get_report_request(job_id: str) -> ReportRequestResponse:
 # ---------------------------------------------------------------------
 
 
-@router.get("/audits/history")
+@app_router.get("/audits/history")
 def get_audit_history(
     shop_domain: str,
     page: int = 1,
@@ -139,7 +157,7 @@ def get_audit_history(
     )
 
 
-@router.get("/audits/latest")
+@app_router.get("/audits/latest")
 def get_latest_audit(shop_domain: str) -> dict:
     if not shop_domain.strip():
         raise HTTPException(status_code=422, detail="Shop domain is required.")
@@ -152,18 +170,13 @@ def get_latest_audit(shop_domain: str) -> dict:
     return audit
 
 
-@router.get("/audits/{audit_id}/products")
-def get_audit_products(audit_id: str) -> dict:
-    products = audit_repo.get_audit_products(audit_id)
-
-    return {
-        "audit_id": audit_id,
-        "products": products,
-        "total": len(products),
-    }
+@app_router.get("/audits/{audit_id}/products")
+def get_audit_products(audit_id: str, shop_domain: str) -> dict:
+    products = audit_repo.get_audit_products(audit_id, shop_domain.strip())
+    return {"audit_id": audit_id, "products": products, "total": len(products)}
 
 
-@router.get("/products")
+@app_router.get("/products")
 def get_all_products(shop_domain: str) -> dict:
     if not shop_domain.strip():
         raise HTTPException(status_code=422, detail="Shop domain is required.")
@@ -178,7 +191,7 @@ def get_all_products(shop_domain: str) -> dict:
     }
 
 
-@router.get("/products/detail")
+@app_router.get("/products/detail")
 def get_product(
     product_id: str,
     shop_domain: str,
@@ -266,7 +279,7 @@ def _mark_product_issue_applied(issue_id: str | None, product_id: str) -> None:
             db.commit()
 
 
-@router.post("/products/fix")
+@app_router.post("/products/fix")
 def fix_product_issue(payload: FixIssueRequest) -> dict:
     shop_domain = payload.shop_domain.strip()
     product_id = payload.product_id.strip()
@@ -309,7 +322,7 @@ class VariantOptionsStateRequest(BaseModel):
     product_id: str
 
 
-@router.post("/products/variant-options-state")
+@app_router.post("/products/variant-options-state")
 def get_variant_options_state(payload: VariantOptionsStateRequest) -> dict:
     """Read-only: every variant (fully paginated) with its option values."""
     try:
@@ -340,7 +353,7 @@ class StoreFixRequest(BaseModel):
     merchant_approved: bool | None = None
 
 
-@router.post("/store/fix")
+@app_router.post("/store/fix")
 def store_fix(body: StoreFixRequest):
     fix_engine = FixEngine()
 
@@ -351,7 +364,10 @@ def store_fix(body: StoreFixRequest):
 
     try:
 
-        with safe_db("validate_and_record_store_fix") as db:
+        with safe_db(
+            "validate_and_record_store_fix",
+            reraise=True,
+        ) as db:
             if db is None:
                 raise HTTPException(
                     status_code=503,
@@ -461,7 +477,7 @@ def store_fix(body: StoreFixRequest):
 _SHOP_DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.myshopify\.com$")
 
 
-@router.get("/agent-discovery/check")
+@app_router.get("/agent-discovery/check")
 def live_agent_discovery_check(shop_domain: str) -> dict:
     domain = shop_domain.strip().lower()
     if not _SHOP_DOMAIN_RE.match(domain):
@@ -470,3 +486,15 @@ def live_agent_discovery_check(shop_domain: str) -> dict:
         return check_agent_discovery_readiness(f"https://{domain}")
     except InvalidStoreURLError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+# ---------------------------------------------------------
+# REGISTER PROTECTED SHOPIFY APPLICATION ROUTES
+# ---------------------------------------------------------
+
+app_router.include_router(bulk_fix_router)
+app_router.include_router(settings_router)
+
+# Include all protected routes under the main router.
+from app.api.internal_routes import router as internal_router
+app_router.include_router(internal_router)
+router.include_router(app_router)

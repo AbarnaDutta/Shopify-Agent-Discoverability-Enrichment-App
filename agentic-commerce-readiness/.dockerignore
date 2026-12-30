@@ -1,0 +1,11 @@
+node_modules
+build
+.react-router
+.shopify
+.cursor
+.gemini
+.vscode
+.env
+.env.*
+*.md
+prisma/dev.sqlite

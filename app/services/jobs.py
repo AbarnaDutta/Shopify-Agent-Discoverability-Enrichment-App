@@ -1,60 +1,68 @@
-# app/services/jobs.py
+# app/services/jobs.py(new)
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import os
 import queue
 import threading
+import time
+import traceback
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
-import traceback
-import os
-import time
+
+from dotenv import load_dotenv
 
 from app.core.config import get_app_settings
+from app.core.database import is_db_available
+from app.integrations.email_clients.ses_mail import SESMail
+from app.services import plan_service
+from app.services.audit_engine import audit_products
+from app.services.audit_repository import audit_repo
+from app.services.email_service import EmailService
+from app.services.job_repository import job_repo
 from app.services.product_fetcher import (
+    EmptyStoreError,
     InvalidStoreURLError,
     NonShopifyStoreError,
     StoreUnreachableError,
-    EmptyStoreError,
-    fetch_products_public,
     compact_product,
+    fetch_products_public,
     normalize_store_url,
 )
-from app.services.shopify_admin_fetcher import (
-    ShopifyAdminAPIError,
-    ShopifyAuthError,
-    fetch_products_admin,
-    fetch_store_context_admin,
-    fetch_store_policies,
-)
-import contextlib
 from app.services.report_builder import (
+    LLMAuthError,
     LLMQuotaExceededError,
     LLMRateLimitError,
     LLMResponseError,
-    LLMAuthError,
-    get_llm_adapter,
-    get_bedrock_adapter,
     check_agent_discovery_readiness,
+    get_bedrock_adapter,
+    get_llm_adapter,
 )
-from app.services.email_service import EmailService
-from app.integrations.email_clients.ses_mail import SESMail
-from app.services.job_repository import job_repo
-from app.services.audit_repository import audit_repo
 from app.services.settings_repository import settings_repo
-from dotenv import load_dotenv
-from app.services.audit_engine import audit_products
+from app.services.shopify_admin_fetcher import (
+    ShopifyAuthError,
+    fetch_products_admin,
+    fetch_store_context_admin,
+)
 
 load_dotenv()
 
+PUBLIC_MAX_PRODUCTS = 10
+SHOPIFY_API_VERSION = "2026-07"
+
 email_service = EmailService(
     email_client=SESMail(
-        sender_email  = os.getenv("SENDER_EMAIL"),
-        smtp_username = os.getenv("SES_SMTP_USERNAME"),
-        smtp_password = os.getenv("SES_SMTP_PASSWORD"),
+        sender_email=os.getenv("SENDER_EMAIL"),
+        smtp_username=os.getenv("SES_SMTP_USERNAME"),
+        smtp_password=os.getenv("SES_SMTP_PASSWORD"),
     )
 )
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
 @dataclass
@@ -67,6 +75,7 @@ class ReportJob:
     shop_domain: str | None = None
     access_token: str | None = None
     send_report: bool = True
+    is_auto: bool = False
     status: str = "queued"
     created_at: str = field(default_factory=lambda: dt.datetime.now(dt.timezone.utc).isoformat() + "Z")
     updated_at: str = field(default_factory=lambda: dt.datetime.now(dt.timezone.utc).isoformat() + "Z")
@@ -74,7 +83,18 @@ class ReportJob:
     error_type: str | None = None
     report: dict[str, Any] | None = None
 
+
 _ERROR_CATALOGUE: list[tuple[type, str, str]] = [
+    (
+        plan_service.PlanLimitError,
+        "plan_limit",
+        "You've used all the audits on your plan for this period.",
+    ),
+    (
+        plan_service.PlanCheckUnavailableError,
+        "plan_check_failed",
+        "We couldn't check your plan. Please try again.",
+    ),
     (
         InvalidStoreURLError,
         "invalid_store_url",
@@ -122,6 +142,7 @@ _ERROR_CATALOGUE: list[tuple[type, str, str]] = [
     ),
 ]
 
+
 def _classify_exception(error: Exception) -> tuple[str, str]:
     for exc_class, error_type, user_message in _ERROR_CATALOGUE:
         if isinstance(error, exc_class):
@@ -131,6 +152,7 @@ def _classify_exception(error: Exception) -> tuple[str, str]:
         "Our team has been notified. Please try again later."
     )
 
+
 class JobQueue:
 
     def __init__(self) -> None:
@@ -138,8 +160,8 @@ class JobQueue:
         self._jobs: dict[str, ReportJob] = {}
         self._lock = threading.Lock()
         self._started = False
-        self._gemini_gate = threading.Semaphore(1)   
-        self._bedrock_gate = threading.Semaphore(2)  
+        self._gemini_gate = threading.Semaphore(1)
+        self._bedrock_gate = threading.Semaphore(2)
         self._provider_lock = threading.Lock()
         self._active_gemini = 0
         self._active_bedrock = 0
@@ -163,6 +185,7 @@ class JobQueue:
         shop_domain: str | None = None,
         access_token: str | None = None,
         send_report: bool = True,
+        is_auto: bool = False,
     ) -> ReportJob:
         job = ReportJob(
             job_id=str(uuid.uuid4()),
@@ -173,6 +196,7 @@ class JobQueue:
             shop_domain=shop_domain,
             access_token=access_token,
             send_report=send_report,
+            is_auto=is_auto,
         )
         job_repo.create(job.job_id, job.email, job.store_url, job.language)
         with self._lock:
@@ -190,29 +214,31 @@ class JobQueue:
         if row is None:
             return None
 
-        job = ReportJob(
+        return ReportJob(
             job_id=row.job_id,
             email=row.email,
             store_url=row.store_url,
             language=getattr(row, "language", "English"),
             status=row.status,
-            created_at=row.created_at.isoformat() + "Z",
-            updated_at=row.updated_at.isoformat() + "Z",
+            created_at=row.created_at.isoformat(),
+            updated_at=row.updated_at.isoformat(),
             error=row.error,
+            error_type=row.error_type,
             report=row.report,
         )
-        with self._lock:
-            self._jobs[job.job_id] = job
-        return job
 
     def serialize(self, job: ReportJob) -> dict[str, Any]:
-        return asdict(job)
+        data = asdict(job)
+        data.pop("access_token", None)  
+        return data
 
     def _worker_loop(self) -> None:
         while True:
             job_id = self._queue.get()
             try:
                 self._process_job(job_id)
+            except Exception:
+                traceback.print_exc()
             finally:
                 self._queue.task_done()
 
@@ -225,100 +251,99 @@ class JobQueue:
             return adapter, gate, default_provider
 
         with self._provider_lock:
-            gemini_free = self._active_gemini == 0
-            if gemini_free:
+            if self._active_gemini == 0:
+                adapter = get_llm_adapter("gemini", model)
                 self._active_gemini += 1
-                return get_llm_adapter("gemini", model), None, "gemini"
-            else:
-                self._active_bedrock += 1
-                return get_bedrock_adapter(), None, "bedrock"
+                return adapter, None, "gemini"
+
+            adapter = get_bedrock_adapter()
+            self._active_bedrock += 1
+            return adapter, None, "bedrock"
 
     def _release_provider(self, provider_label: str) -> None:
-        if provider_label in ("gemini", "bedrock"):
-            with self._provider_lock:
-                if provider_label == "gemini":
-                    self._active_gemini = max(0, self._active_gemini - 1)
-                else:
-                    self._active_bedrock = max(0, self._active_bedrock - 1)
+        with self._provider_lock:
+            if provider_label == "gemini":
+                self._active_gemini = max(0, self._active_gemini - 1)
+            elif provider_label == "bedrock":
+                self._active_bedrock = max(0, self._active_bedrock - 1)
+
+    def _fetch_app_data(self, job: ReportJob, max_products: int):
+        """Products and store context for a Shopify app audit."""
+        products = fetch_products_admin(
+            shop_domain=job.shop_domain,
+            access_token=job.access_token,
+            max_products=max_products,
+            api_version=SHOPIFY_API_VERSION,
+        )
+        if not products:
+            raise EmptyStoreError(
+                f"'{job.shop_domain}' has no products available through the Shopify Admin API."
+            )
+        settings_repo.refresh_token(job.shop_domain, job.access_token)
+
+        try:
+            store_context = fetch_store_context_admin(
+                shop_domain=job.shop_domain,
+                access_token=job.access_token,
+                api_version=SHOPIFY_API_VERSION,
+            )
+            failed_sections = {
+                k: v.get("status")
+                for k, v in (store_context.get("sections") or {}).items()
+                if v.get("status") != "ok"
+            }
+            print(f"[JOB {job.job_id}] Store context sections not ok: {failed_sections or 'none'}")
+        except Exception as ctx_error:
+            print(f"[JOB {job.job_id}] Store context fetch failed: {ctx_error}")
+            store_context = {}
+
+        return products, store_context
 
     def _process_job(self, job_id: str) -> None:
-        print("=" * 80)
-        print(f"[JOB {job_id}] PROCESS START")
-        print("=" * 80)
         job = self.get(job_id)
         if job is None:
             return
 
-        self._update_job(job_id, status="processing", error=None, error_type=None)
+        print(f"[JOB {job_id}] PROCESS START ({job.source})")
         effective_provider = None
+        usage_id = None
+        used = 0
+
         try:
-            print(f"[JOB {job_id}] Starting store fetch")
-            print(f"[JOB {job_id}] Store: {job.store_url}")
-            print(f"[JOB {job_id}] Language: {job.language}")
+            self._update_job(job_id, status="processing", error=None, error_type=None)
             settings = get_app_settings()
+
             if job.source == "shopify_app":
                 if not job.shop_domain:
                     raise ValueError("Shopify shop domain is missing.")
                 if not job.access_token:
                     raise ValueError("Shopify access token is missing.")
 
-                print(f"[JOB {job_id}] Fetching products through Shopify Admin API")
-                products = fetch_products_admin(
-                    shop_domain=job.shop_domain,
-                    access_token=job.access_token,
-                    max_products=10,
-                    api_version="2026-07",
-                )
-                if not products:
-                    raise EmptyStoreError(
-                        f"'{job.shop_domain}' has no products available through the Shopify Admin API."
-                    )
-                settings_repo.refresh_token(job.shop_domain, job.access_token)
-
-                print(f"[JOB {job_id}] Fetching store context")
-                try:
-                    store_context = fetch_store_context_admin(
-                        shop_domain=job.shop_domain,
-                        access_token=job.access_token,
-                        api_version="2026-07",
-                    )
-                    failed_sections = {
-                        k: v.get("status")
-                        for k, v in (store_context.get("sections") or {}).items()
-                        if v.get("status") != "ok"
-                    }
-                    print(f"[JOB {job_id}] Store context fetched; sections not ok: {failed_sections or 'none'}")
-                except Exception as ctx_error:
-                    print(f"[JOB {job_id}] Admin store context fetch failed: {ctx_error}")
-                    store_context = {}
-
+                usage_id, max_products = plan_service.reserve(job.shop_domain)
+                products, store_context = self._fetch_app_data(job, max_products)
                 store_url = f"https://{job.shop_domain}"
-
             else:
-                print(f"[JOB {job_id}] Fetching products through public storefront")
                 store_url = normalize_store_url(job.store_url)
                 raw_products = fetch_products_public(store_url, settings["max_products"])
                 if not raw_products:
                     raise EmptyStoreError(f"'{store_url}' has no publicly visible products.")
-                products = [compact_product(p, store_url) for p in raw_products]
+                products = [
+                    compact_product(p, store_url)
+                    for p in raw_products[:PUBLIC_MAX_PRODUCTS]
+                ]
                 store_context = None
+
             print(f"[JOB {job_id}] Fetched {len(products)} products")
 
-            print(f"[JOB {job_id}] Checking agent discovery files")
             try:
                 agent_discovery = check_agent_discovery_readiness(store_url)
-                print(f"[JOB {job_id}] Agent discovery: {agent_discovery.get('summary')}")
             except Exception as discovery_error:
                 print(f"[JOB {job_id}] Agent discovery check failed: {discovery_error}")
-                traceback.print_exc()
                 agent_discovery = None
 
-            provider = settings["provider"]
             model = settings["model"]
-
-            adapter, _, effective_provider = self._pick_provider(provider, model)
-
-            print(f"[JOB {job_id}] Routed → {effective_provider}")
+            adapter, _, effective_provider = self._pick_provider(settings["provider"], model)
+            print(f"[JOB {job_id}] Routed to {effective_provider}")
 
             start_time = time.time()
             result = audit_products(
@@ -331,7 +356,6 @@ class JobQueue:
                 analyzer=adapter,
             )
             report = result.report
-
             print(f"[JOB {job_id}] Analysis done in {time.time() - start_time:.2f}s")
 
             report.setdefault("provider", effective_provider)
@@ -340,36 +364,30 @@ class JobQueue:
             report["agent_discovery"] = agent_discovery
 
             self._update_job(job_id, report=report)
+            used = 1  
 
             if job.source == "shopify_app":
-                print(f"[JOB {job_id}] Recording audit history")
                 try:
                     audit_id = audit_repo.record_audit(
-                        shop_domain=job.shop_domain, 
+                        shop_domain=job.shop_domain,
                         report=report,
                         job_id=job_id,
                         provider=report.get("provider", effective_provider),
-                         model=report.get("model", model),
+                        model=report.get("model", model),
                     )
-                    if audit_id:
-                        print(f"[JOB {job_id}] Audit history recorded: {audit_id}")
-                    else:
-                        print(f"[JOB {job_id}] Audit history skipped (DB unavailable)")
+                    print(f"[JOB {job_id}] Audit history: {audit_id or 'skipped (DB unavailable)'}")
                 except Exception as audit_error:
-                    print(f"[JOB {job_id}] Failed to record audit history (report still complete): {audit_error}")
+                    print(f"[JOB {job_id}] Failed to record audit history: {audit_error}")
                     traceback.print_exc()
 
             if job.send_report and job.email:
                 try:
-                    print(f"[JOB {job_id}] Sending email")
                     email_service.send_report_email(
                         job.email, report, products, store_url, language=job.language
                     )
                     print(f"[JOB {job_id}] Email sent")
                 except Exception as email_error:
                     print(f"[JOB {job_id}] Email failed (report still complete): {email_error}")
-            else:
-                print(f"[JOB {job_id}] Report email skipped (notifications disabled)")
 
             self._update_job(job_id, status="completed")
 
@@ -378,6 +396,9 @@ class JobQueue:
             traceback.print_exc()
             error_type, user_message = _classify_exception(error)
             self._update_job(job_id, status="failed", error=user_message, error_type=error_type)
+
+            if job.is_auto and isinstance(error, plan_service.PlanLimitError):
+                settings_repo.retry_tomorrow(job.shop_domain)
 
             if isinstance(error, ShopifyAuthError) and job.shop_domain:
                 try:
@@ -388,16 +409,25 @@ class JobQueue:
         finally:
             if effective_provider:
                 self._release_provider(effective_provider)
-
+            if usage_id:
+                try:
+                    plan_service.set_used(usage_id, used)  # 0 refunds the audit
+                except Exception:
+                    traceback.print_exc()
+                    
+        if is_db_available():
+            with self._lock:
+                self._jobs.pop(job_id, None)
         print(f"[JOB {job_id}] PROCESS COMPLETED")
-        print("=" * 80)  
+
     def _update_job(self, job_id: str, **changes: Any) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
                 for key, value in changes.items():
                     setattr(job, key, value)
-                job.updated_at = dt.datetime.now(dt.timezone.utc).isoformat() + "Z"
+                job.updated_at = _now_iso()
         job_repo.update(job_id, **changes)
+
 
 job_queue = JobQueue()

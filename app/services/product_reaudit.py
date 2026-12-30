@@ -1,8 +1,11 @@
+# app/services/product_reaudit.py
 import logging
 import threading
 import time
 
 from app.core.config import get_app_settings
+from app.services import plan_service
+from app.services.shopify_tokens import fresh_token
 from app.services.audit_engine import audit_products
 from app.services.audit_repository import audit_repo
 from app.services.settings_repository import settings_repo
@@ -35,7 +38,8 @@ def mark_recent_fix(shop_domain: str, product_id: str) -> None:
 
 
 def reaudit_product(shop_domain: str, product_id: str, access_token: str, language: str) -> None:
-    from app.services.jobs import job_queue  # local import avoids a circular import
+    from app.services.jobs import job_queue
+    access_token = fresh_token(shop_domain)
 
     numeric_id = product_id.rsplit("/", 1)[-1]
 
@@ -60,19 +64,26 @@ def reaudit_product(shop_domain: str, product_id: str, access_token: str, langua
 
     settings = get_app_settings()
     model = settings["model"]
-    adapter, _, provider = job_queue._pick_provider(settings["provider"], model)
+
+    usage_id, _ = plan_service.reserve(shop_domain)
+    used = 0
     try:
-        result = audit_products(
-            raw_products=products,
-            store_context=store_context,
-            store_url=f"https://{shop_domain}",
-            provider=provider,
-            model=model,
-            language=language,
-            analyzer=adapter,
-        )
+        adapter, _, provider = job_queue._pick_provider(settings["provider"], model)
+        try:
+            result = audit_products(
+                raw_products=products,
+                store_context=store_context,
+                store_url=f"https://{shop_domain}",
+                provider=provider,
+                model=model,
+                language=language,
+                analyzer=adapter,
+            )
+            used = 1
+        finally:
+            job_queue._release_provider(provider)
     finally:
-        job_queue._release_provider(provider)
+        plan_service.set_used(usage_id, used)
 
     report = result.report
     entries = report.get("products") or []
@@ -99,9 +110,10 @@ def reaudit_product(shop_domain: str, product_id: str, access_token: str, langua
 def _safe_run(*args) -> None:
     try:
         reaudit_product(*args)
+    except plan_service.PlanLimitError:
+        logger.info("Re-audit skipped: plan limit reached for %s", args[0])
     except ShopifyAuthError:
-        logger.warning("Re-audit: stale token for %s", args[0])
-        settings_repo.clear_token(args[0], only_if_token=args[2])
+        logger.warning("Re-audit: Shopify rejected the token for %s", args[0])
     except Exception:
         logger.exception("Product re-audit failed")
 

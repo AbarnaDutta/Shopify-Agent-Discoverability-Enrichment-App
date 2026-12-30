@@ -10,21 +10,14 @@ import {
   Settings as SettingsIcon,
 } from "lucide-react";
 
-const BACKEND_URL = "https://geo.properoapps.in/api";
+import { backendFetch } from "../utils/backend.server";
 
 const LANGUAGES = [
   "English",
-  "Spanish",
-  "French",
   "German",
-  "Italian",
-  "Portuguese",
-  "Dutch",
-  "Hindi",
+  "French",
+  "Spanish",
   "Japanese",
-  "Korean",
-  "Chinese (Simplified)",
-  "Arabic",
 ];
 
 const DEFAULT_SETTINGS = {
@@ -80,9 +73,7 @@ export const loader = async ({ request }) => {
   let settings = DEFAULT_SETTINGS;
   let settingsError = false;
   try {
-    const res = await fetch(
-      `${BACKEND_URL}/settings?shop_domain=${encodeURIComponent(shopDomain)}`
-    );
+    const res = await backendFetch(`/settings?shop_domain=${encodeURIComponent(shopDomain)}`);
     if (!res.ok) throw new Error(`Backend ${res.status}`);
     settings = { ...DEFAULT_SETTINGS, ...(await res.json()) };
   } catch (error) {
@@ -114,6 +105,9 @@ export const action = async ({ request }) => {
   const notificationEmail = String(form.get("notificationEmail") || "").trim();
   const language = String(form.get("language") || "English");
   const autoAuditEnabled = form.get("autoAuditEnabled") === "true";
+  const autoAuditFrequency = String(
+    form.get("autoAuditFrequency") || "monthly"
+  );
   const autoReauditEnabled = form.get("autoReauditEnabled") === "true";
 
   if (notificationsEnabled && !EMAIL_RE.test(notificationEmail)) {
@@ -124,9 +118,8 @@ export const action = async ({ request }) => {
   }
 
   try {
-    const res = await fetch(`${BACKEND_URL}/settings`, {
+    const res = await backendFetch("/settings", {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         shop_domain: session.shop,
         access_token: session.accessToken,
@@ -134,6 +127,7 @@ export const action = async ({ request }) => {
         notification_email: notificationsEnabled ? notificationEmail : null,
         language,
         auto_audit_enabled: autoAuditEnabled,
+        auto_audit_frequency: autoAuditFrequency,
         auto_reaudit_enabled: autoReauditEnabled,
       }),
     });
@@ -184,6 +178,18 @@ export default function Settings() {
   const [autoReauditEnabled, setAutoReauditEnabled] = useState(
     savedSettings.auto_reaudit_enabled
   );
+  const [autoAuditFrequency, setAutoAuditFrequency] = useState(
+    savedSettings.auto_audit_frequency || "monthly"
+  );
+
+  const availableFrequencies =
+    savedSettings.available_auto_audit_frequencies || ["monthly"];
+
+  const frequencyLabels = {
+    monthly: "Monthly",
+    weekly: "Weekly",
+    daily: "Daily",
+  };
 
   const [showSaved, setShowSaved] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -231,6 +237,7 @@ export default function Settings() {
         notificationEmail: email,
         language,
         autoAuditEnabled: String(autoAuditEnabled),
+        autoAuditFrequency,
         autoReauditEnabled: String(autoReauditEnabled),
       },
       { method: "post" }
@@ -375,14 +382,11 @@ export default function Settings() {
             title="Automatic audit"
             description={
               autoAuditEnabled && nextRunLabel
-                ? `Runs a full catalog audit every month. Next run: ${nextRunLabel}.`
-                : "Runs a full catalog audit automatically every month."
+                ? `Automatically audits your full catalog. Next run: ${nextRunLabel}.`
+                : "Automatically audits your full product catalog at your selected frequency."
             }
           >
-            <div className="flex items-center gap-3">
-              <span className="rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-3 py-1 text-xs font-semibold text-[var(--app-muted)]">
-                Monthly
-              </span>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
               <Toggle
                 label="Automatic audit"
                 checked={autoAuditEnabled}
@@ -391,6 +395,21 @@ export default function Settings() {
                   setAutoAuditEnabled(value);
                 }}
               />
+
+              {availableFrequencies.length > 1 ? (
+                <select
+                  value={autoAuditFrequency}
+                  onChange={(e) => { markDirty(); setAutoAuditFrequency(e.target.value); }}
+                  disabled={!autoAuditEnabled}
+                  className="w-full rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-3 py-2 text-sm sm:w-36"
+                >
+                  {availableFrequencies.map((f) => <option key={f} value={f}>{frequencyLabels[f]}</option>)}
+                </select>
+              ) : (
+                <span className="rounded-md border border-[var(--app-border)] bg-[var(--acr-panel)] px-3 py-2 text-sm font-semibold text-[var(--app-muted)]">
+                  Monthly
+                </span>
+              )}
             </div>
           </SettingRow>
 

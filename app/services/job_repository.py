@@ -10,7 +10,7 @@ from app.core.database import ReportRequest, safe_db
 class JobRepository:
 
     def create(self, job_id: str, email: str, store_url: str, language: str = "English") -> None:
-        with safe_db("create job") as db:
+        with safe_db("create job", reraise=True) as db:
             if db is None:
                 return
             row = ReportRequest(
@@ -36,7 +36,7 @@ class JobRepository:
             db.commit()
 
     def get(self, job_id: str) -> ReportRequest | None:
-        with safe_db("get job") as db:
+        with safe_db("get job", reraise=True) as db:
             if db is None:
                 return None
             return db.query(ReportRequest).filter_by(job_id=job_id).first()

@@ -1,13 +1,22 @@
-# app/core/database.py
+# app/core/database.py(new)
 from __future__ import annotations
 
 import logging
 import os
 import datetime as dt
 from contextlib import contextmanager
-from typing import Any, Generator
 
-from sqlalchemy import create_engine, Column, String, DateTime, Text, JSON, Boolean
+from sqlalchemy import (
+    create_engine,
+    Column,
+    String,
+    DateTime,
+    Text,
+    JSON,
+    Boolean,
+    Index,
+    CheckConstraint,
+)
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy import ForeignKey, Integer
@@ -80,7 +89,91 @@ class StoreSettings(Base):
                                    default=lambda: dt.datetime.now(dt.timezone.utc),
                                    onupdate=lambda: dt.datetime.now(dt.timezone.utc))
 
+class ShopPlan(Base):
+    __tablename__ = "shop_plans"
 
+    shop_domain = Column(String(255), primary_key=True)
+    plan = Column(String(16), nullable=False, default="free")
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: dt.datetime.now(dt.timezone.utc),
+        onupdate=lambda: dt.datetime.now(dt.timezone.utc),
+    )
+
+
+class UsageReservation(Base):
+    __tablename__ = "usage_reservations"
+    __table_args__ = (
+        Index(
+            "ix_usage_reservations_shop_created",
+            "shop_domain",
+            "created_at",
+        ),
+        CheckConstraint(
+            "reserved_analyses > 0",
+            name="ck_usage_reservation_positive_reserved",
+        ),
+        CheckConstraint(
+            "actual_analyses >= 0",
+            name="ck_usage_reservation_nonnegative_actual",
+        ),
+        CheckConstraint(
+            "actual_analyses <= reserved_analyses",
+            name="ck_usage_reservation_actual_lte_reserved",
+        ),
+        CheckConstraint(
+            "status IN ('reserved', 'completed', 'released', 'expired')",
+            name="ck_usage_reservation_valid_status",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True)
+
+    shop_domain = Column(
+        String(255),
+        nullable=False,
+        index=True,
+    )
+
+    reserved_analyses = Column(
+        Integer,
+        nullable=False,
+    )
+
+    actual_analyses = Column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+
+    status = Column(
+        String(20),
+        nullable=False,
+        default="reserved",
+        server_default="reserved",
+        index=True,
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: dt.datetime.now(dt.timezone.utc),
+    )
+
+    completed_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    expires_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+
+    
 class Audit(Base):
     __tablename__ = "audits"
 
@@ -260,30 +353,30 @@ def get_db() -> Session | None:
 
 
 @contextmanager
-def safe_db(operation: str) -> Generator[Session | None, None, None]:
+def safe_db(operation: str, reraise: bool = False):
     if not is_db_available():
+        if reraise:
+            raise RuntimeError(
+                f"Database unavailable during operation: {operation}"
+            )
         yield None
         return
 
     db = get_db()
+
     try:
         yield db
-    except OperationalError as e:
-        log.error("DB connection error during '%s': %s", operation, e)
-        if db:
-            try: db.rollback()
-            except Exception: pass
-    except SQLAlchemyError as e:
-        log.error("DB error during '%s': %s", operation, e)
-        if db:
-            try: db.rollback()
-            except Exception: pass
-    except Exception as e:
-        log.error("Unexpected DB error during '%s': %s", operation, e)
-        if db:
-            try: db.rollback()
-            except Exception: pass
+
+    except Exception as exc:
+        log.exception(
+            "Database operation failed: %s",
+            operation,
+        )
+
+        db.rollback()
+
+        if reraise:
+            raise
+
     finally:
-        if db:
-            try: db.close()
-            except Exception: pass
+        db.close()           
