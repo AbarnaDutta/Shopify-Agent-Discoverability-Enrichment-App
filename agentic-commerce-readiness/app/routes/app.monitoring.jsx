@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouteLoaderData } from "react-router";
 import { RefreshCw, History } from "lucide-react";
 
-const BACKEND_URL = "https://geo.properoapps.in/api";
+const BACKEND_URL = "/app/api";
 const PAGE_SIZE = 5;
 
 export default function Monitoring() {

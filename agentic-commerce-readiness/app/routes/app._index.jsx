@@ -4,8 +4,9 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { useFetcher, useNavigate, Link } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
+import { backendFetch } from "../utils/backend.server";
 
-const BACKEND_URL = "https://geo.properoapps.in/api";
+const BACKEND_URL = "/app/api";
 
 const LABELS = {
   scoreOverall: "Overall Readiness",
@@ -65,9 +66,7 @@ export const loader = async ({ request }) => {
 
 async function loadBackendSettings(shopDomain) {
   try {
-    const res = await fetch(
-      `${BACKEND_URL}/settings?shop_domain=${encodeURIComponent(shopDomain)}`
-    );
+    const res = await backendFetch(`/settings?shop_domain=${encodeURIComponent(shopDomain)}`);
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -120,9 +119,8 @@ export const action = async ({ request }) => {
   let response;
 
   try {
-    response = await fetch(`${BACKEND_URL}/shopify-app/report-requests`, {
+    response = await backendFetch("/shopify-app/report-requests", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         email: sendReport ? email : null,
         send_report: sendReport,

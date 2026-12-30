@@ -22,7 +22,7 @@ import {
   Loader2,
 } from "lucide-react";
 
-const BACKEND_URL = "https://geo.properoapps.in/api";
+const BACKEND_URL = "/app/api";
 
 
 /* -------------------------------------------------------------------------- */

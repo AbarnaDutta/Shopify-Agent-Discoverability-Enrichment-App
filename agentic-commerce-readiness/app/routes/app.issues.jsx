@@ -26,8 +26,9 @@ import {
   isLocked,
   isMetaRowValid,
 } from "../components/fix-shared";
+import { backendFetch } from "../utils/backend.server";
 
-const API_BASE = "https://geo.properoapps.in/api";
+const API_BASE = "/app/api";
 
 export async function action({ request }) {
   const { session } = await authenticate.admin(request);
@@ -40,14 +41,10 @@ export async function action({ request }) {
 
   const payload = await request.json();
 
-  const response = await fetch(`${API_BASE}/store/fix`, {
+  const response = await backendFetch("/store/fix", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...payload,
-      shop_domain: session.shop,
-      access_token: session.accessToken,
-    }),
+    signal: AbortSignal.timeout(60000),
+    body: JSON.stringify({ ...payload, shop_domain: session.shop, access_token: session.accessToken }),
   });
 
   const data = await response

@@ -1,11 +1,12 @@
 // app/routes/app.bulk-fix.jsx
 import { authenticate } from "../shopify.server";
+import { backendFetch } from "../utils/backend.server";
 
 const API_BASE = "https://geo.properoapps.in/api";
 
 async function backendJson(path, init) {
   try {
-    const res = await fetch(`${API_BASE}${path}`, init);
+    const res = await backendFetch(path, { signal: AbortSignal.timeout(60000), ...init });
     const data = await res.json().catch(() => ({ detail: "Invalid response from fix backend." }));
     return Response.json(data, { status: res.status });
   } catch {
@@ -15,7 +16,7 @@ async function backendJson(path, init) {
 
 async function backendCsv(path, fallbackName) {
   try {
-    const res = await fetch(`${API_BASE}${path}`);
+    const res = await backendFetch(path, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       return Response.json(

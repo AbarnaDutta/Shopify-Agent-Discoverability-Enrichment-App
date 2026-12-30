@@ -75,8 +75,7 @@ export default function Products() {
       try {
         setError(null);
 
-        const response = await fetch(
-          `https://geo.properoapps.in/api/products?shop_domain=${encodeURIComponent(shopDomain)}`
+        const response = await fetch(`/app/api/products?shop_domain=${encodeURIComponent(shopDomain)}`
         );
 
         if (response.status === 404) {
