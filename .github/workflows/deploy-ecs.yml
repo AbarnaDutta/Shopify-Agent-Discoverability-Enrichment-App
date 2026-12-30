@@ -1,0 +1,50 @@
+name: Deploy agentic-commerce-app to ECS
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'agentic-commerce-readiness/**'
+      - '.github/workflows/deploy-ecs.yml'
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REGISTRY: 657229083717.dkr.ecr.ap-south-1.amazonaws.com
+  ECR_REPOSITORY: agentic-commerce-app
+  IMAGE_TAG: ${{ github.sha }}
+  ECS_CLUSTER: agentic-commerce-cluster
+  ECS_SERVICE: agentic-commerce-service
+  ECS_TASK_DEFINITION: agentic-commerce-task
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image to Amazon ECR
+        working-directory: agentic-commerce-readiness
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Deploy Updated Image to ECS Service
+        run: |
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.ECS_SERVICE }} \
+            --task-definition ${{ env.ECS_TASK_DEFINITION }} \
+            --force-new-deployment
